@@ -215,6 +215,9 @@ fun getLocalFilesSaf(dir: DocumentFile, basePath: String): Map<String, Pair<Long
     return result
 }
 
+import net.schmizz.sshj.xfer.InMemoryDestFile
+import net.schmizz.sshj.xfer.InMemorySourceFile
+
 fun getOrCreateSafFile(root: DocumentFile, path: String): DocumentFile {
     val parts = path.split("/")
     var current = root
@@ -231,30 +234,16 @@ fun getOrCreateSafFile(root: DocumentFile, path: String): DocumentFile {
     return current
 }
 
-class SafSourceFile(val contentResolver: ContentResolver, val file: DocumentFile) : LocalSourceFile {
+class SafSourceFile(val contentResolver: ContentResolver, val file: DocumentFile) : InMemorySourceFile() {
     override fun getName() = file.name!!
     override fun getLength() = file.length()
     override fun getInputStream() = contentResolver.openInputStream(file.uri)!!
-    override fun getChildren(filter: LocalFileFilter?) = mutableListOf<LocalSourceFile>()
-    override fun isFile() = true
-    override fun isDirectory() = false
-    override fun providesAtimeMtime() = false
-    override fun getLastAccessTime() = file.lastModified() / 1000L
-    override fun getLastModifiedTime() = file.lastModified() / 1000L
-    override fun getPermissions() = 0
 }
 
-fun createSafDestFile(contentResolver: ContentResolver, docFile: DocumentFile): LocalDestFile {
-    return object : LocalDestFile {
+fun createSafDestFile(contentResolver: ContentResolver, docFile: DocumentFile): InMemoryDestFile {
+    return object : InMemoryDestFile() {
         override fun getOutputStream(): OutputStream = contentResolver.openOutputStream(docFile.uri, "w")!!
-        override fun getChild(name: String): LocalDestFile {
-            val newFile = docFile.findFile(name) ?: docFile.createFile("application/octet-stream", name)!!
-            return createSafDestFile(contentResolver, newFile)
-        }
-        override fun getTargetDirectory(): LocalDestFile = this
-        override fun setPermissions(perms: Int) {}
-        override fun setLastAccessedTime(t: Long) {}
-        override fun setLastModifiedTime(t: Long) {}
+        override fun getOutputStream(append: Boolean): OutputStream = contentResolver.openOutputStream(docFile.uri, if (append) "wa" else "w")!!
     }
 }
 
