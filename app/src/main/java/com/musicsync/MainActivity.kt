@@ -21,11 +21,17 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.sftp.SFTPClient
 import net.schmizz.sshj.transport.verification.PromiscuousVerifier
 import java.io.File
+import java.security.Security
+import org.bouncycastle.jce.provider.BouncyCastleProvider
 import kotlin.system.exitProcess
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        
+        // Fix Android's outdated BouncyCastle provider for SSHJ X25519
+        Security.removeProvider("BC")
+        Security.insertProviderAt(BouncyCastleProvider(), 1)
         
         // Request broad storage permissions for Android 11+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
