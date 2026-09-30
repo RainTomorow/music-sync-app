@@ -27,6 +27,8 @@ import net.schmizz.sshj.sftp.SFTPClient
 import net.schmizz.sshj.xfer.LocalDestFile
 import net.schmizz.sshj.xfer.LocalSourceFile
 import net.schmizz.sshj.xfer.LocalFileFilter
+import net.schmizz.sshj.xfer.InMemoryDestFile
+import net.schmizz.sshj.xfer.InMemorySourceFile
 import net.schmizz.sshj.transport.verification.PromiscuousVerifier
 import net.schmizz.sshj.sftp.FileAttributes
 import java.io.File
@@ -215,9 +217,6 @@ fun getLocalFilesSaf(dir: DocumentFile, basePath: String): Map<String, Pair<Long
     return result
 }
 
-import net.schmizz.sshj.xfer.InMemoryDestFile
-import net.schmizz.sshj.xfer.InMemorySourceFile
-
 fun getOrCreateSafFile(root: DocumentFile, path: String): DocumentFile {
     val parts = path.split("/")
     var current = root
@@ -243,7 +242,7 @@ class SafSourceFile(val contentResolver: ContentResolver, val file: DocumentFile
 fun createSafDestFile(contentResolver: ContentResolver, docFile: DocumentFile): InMemoryDestFile {
     return object : InMemoryDestFile() {
         override fun getOutputStream(): OutputStream = contentResolver.openOutputStream(docFile.uri, "w")!!
-        override fun getOutputStream(append: Boolean): OutputStream = contentResolver.openOutputStream(docFile.uri, if (append) "wa" else "w")!!
+        override fun getLength(): Long = docFile.length()
     }
 }
 
