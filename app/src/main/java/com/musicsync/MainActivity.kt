@@ -93,12 +93,11 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun SyncScreen(activity: MainActivity, prefs: android.content.SharedPreferences) {
-    var logs by remember { mutableStateOf("Ready to sync.") }
-    var progress by remember { mutableStateOf(0f) }
-    var isSyncing by remember { mutableStateOf(false) }
+    val logs by SyncState.logs.collectAsState()
+    val progress by SyncState.progress.collectAsState()
+    val isSyncing by SyncState.isSyncing.collectAsState()
     
     var useSdCard by remember { mutableStateOf(prefs.getBoolean("useSdCard", false)) }
-    val coroutineScope = rememberCoroutineScope()
 
     Column(
         modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -127,25 +126,15 @@ fun SyncScreen(activity: MainActivity, prefs: android.content.SharedPreferences)
 
         val doSync = { mode: SyncMode ->
             if (!isSyncing && (!useSdCard || activity.getSdCardUri() != null)) {
-                isSyncing = true
-                progress = 0f
-                coroutineScope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            syncMusic(activity, useSdCard, mode) { status, percent ->
-                                logs = status
-                                progress = percent
-                            }
-                        }
-                        logs = "Sync complete! Closing app..."
-                        progress = 1f
-                        kotlinx.coroutines.delay(1500)
-                        activity.finishAffinity()
-                        exitProcess(0)
-                    } catch (e: Exception) {
-                        logs = "Error: ${e.message}"
-                        isSyncing = false
-                    }
+                val intent = Intent(activity, SyncService::class.java).apply {
+                    putExtra("MODE", mode.name)
+                    putExtra("USE_SD", useSdCard)
+                    activity.getSdCardUri()?.let { putExtra("SD_URI", it.toString()) }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    activity.startForegroundService(intent)
+                } else {
+                    activity.startService(intent)
                 }
             }
         }
@@ -166,196 +155,5 @@ fun SyncScreen(activity: MainActivity, prefs: android.content.SharedPreferences)
             Spacer(modifier = Modifier.height(12.dp))
         }
         Text(text = logs, modifier = Modifier.padding(16.dp))
-    }
-}
-
-// --- CORE SYNC ENGINE ---
-
-fun getRemoteFiles(sftp: SFTPClient, dir: String): Map<String, Pair<Long, Long>> {
-    val result = mutableMapOf<String, Pair<Long, Long>>()
-    try {
-        val files = sftp.ls(dir)
-        for (f in files) {
-            if (f.name == "." || f.name == "..") continue
-            val fullPath = "$dir/${f.name}"
-            if (f.isDirectory) {
-                result.putAll(getRemoteFiles(sftp, fullPath))
-            } else {
-                result[fullPath] = Pair(f.attributes.mtime ?: 0L, f.attributes.size ?: 0L)
-            }
-        }
-    } catch(e: Exception) {}
-    return result
-}
-
-fun getLocalFilesStandard(dir: File, basePath: String): Map<String, Pair<Long, Long>> {
-    val result = mutableMapOf<String, Pair<Long, Long>>()
-    val files = dir.listFiles() ?: return result
-    for (f in files) {
-        val relPath = if (basePath.isEmpty()) f.name else "$basePath/${f.name}"
-        if (f.isDirectory) {
-            result.putAll(getLocalFilesStandard(f, relPath))
-        } else {
-            result[relPath] = Pair(f.lastModified() / 1000L, f.length())
-        }
-    }
-    return result
-}
-
-fun getLocalFilesSaf(dir: DocumentFile, basePath: String): Map<String, Pair<Long, Long>> {
-    val result = mutableMapOf<String, Pair<Long, Long>>()
-    val files = dir.listFiles()
-    for (f in files) {
-        if (f.name == null) continue
-        val relPath = if (basePath.isEmpty()) f.name!! else "$basePath/${f.name}"
-        if (f.isDirectory) {
-            result.putAll(getLocalFilesSaf(f, relPath))
-        } else {
-            result[relPath] = Pair(f.lastModified() / 1000L, f.length())
-        }
-    }
-    return result
-}
-
-fun getOrCreateSafFile(root: DocumentFile, path: String): DocumentFile {
-    val parts = path.split("/")
-    var current = root
-    for (i in parts.indices) {
-        val part = parts[i]
-        if (part.isEmpty()) continue
-        val isLast = (i == parts.size - 1)
-        var next = current.findFile(part)
-        if (next == null) {
-            next = if (isLast) current.createFile("application/octet-stream", part)!! else current.createDirectory(part)!!
-        }
-        current = next
-    }
-    return current
-}
-
-class SafSourceFile(val contentResolver: ContentResolver, val file: DocumentFile) : InMemorySourceFile() {
-    override fun getName() = file.name!!
-    override fun getLength() = file.length()
-    override fun getInputStream() = contentResolver.openInputStream(file.uri)!!
-}
-
-fun createSafDestFile(contentResolver: ContentResolver, docFile: DocumentFile): InMemoryDestFile {
-    return object : InMemoryDestFile() {
-        override fun getOutputStream(): OutputStream = getOutputStream(false)
-        override fun getOutputStream(append: Boolean): OutputStream =
-            contentResolver.openOutputStream(docFile.uri, if (append) "wa" else "w")!!
-        override fun getLength(): Long = docFile.length()
-    }
-}
-
-suspend fun syncMusic(activity: MainActivity, useSdCard: Boolean, mode: SyncMode, onProgress: suspend (String, Float) -> Unit) {
-    onProgress("Connecting to raspberrypi.local...", 0f)
-    val ssh = SSHClient()
-    ssh.addHostKeyVerifier(PromiscuousVerifier())
-    
-    try {
-        ssh.connect("raspberrypi.local") 
-        ssh.authPassword("pi", "<password>")
-        val sftp = ssh.newSFTPClient()
-        
-        onProgress("Scanning local and remote directories...", 0f)
-        val remoteMap = getRemoteFiles(sftp, "Music").mapKeys { it.key.removePrefix("Music/") }
-        
-        val localMap = mutableMapOf<String, Pair<Long, Long>>()
-        val standardDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "")
-        var safRoot: DocumentFile? = null
-        
-        if (useSdCard) {
-            safRoot = DocumentFile.fromTreeUri(activity, activity.getSdCardUri()!!)
-            if (safRoot != null) {
-                localMap.putAll(getLocalFilesSaf(safRoot, ""))
-            }
-        } else {
-            if (!standardDir.exists()) standardDir.mkdirs()
-            localMap.putAll(getLocalFilesStandard(standardDir, ""))
-        }
-        
-        val allFiles = localMap.keys + remoteMap.keys
-        val toUpload = mutableListOf<String>()
-        val toDownload = mutableListOf<String>()
-        
-        for (f in allFiles) {
-            val localPair = localMap[f] ?: Pair(0L, 0L)
-            val remotePair = remoteMap[f] ?: Pair(0L, 0L)
-            val localTime = localPair.first
-            val localSize = localPair.second
-            val remoteTime = remotePair.first
-            val remoteSize = remotePair.second
-            val isMismatch = (localSize != remoteSize) && (localTime > 0L && remoteTime > 0L)
-            
-            when (mode) {
-                SyncMode.PUSH -> { if (localTime > 0L && (remoteTime == 0L || localTime > remoteTime || isMismatch)) toUpload.add(f) }
-                SyncMode.PULL -> { if (remoteTime > 0L && (localTime == 0L || remoteTime > localTime || isMismatch)) toDownload.add(f) }
-                SyncMode.MERGE -> {
-                    if (localTime > 0L && remoteTime == 0L) toUpload.add(f)
-                    else if (remoteTime > 0L && localTime == 0L) toDownload.add(f)
-                    else if (localTime > remoteTime) toUpload.add(f)
-                    else if (remoteTime > localTime) toDownload.add(f)
-                    else if (isMismatch) toUpload.add(f) 
-                }
-            }
-        }
-        
-        val totalOps = toUpload.size + toDownload.size
-        var currentOp = 0
-        if (totalOps == 0) {
-            onProgress("Everything is up to date!", 1f)
-            return
-        }
-
-        // UPLOADS
-        for (f in toUpload) {
-            val progress = currentOp.toFloat() / totalOps.toFloat()
-            onProgress("Uploading (${currentOp + 1}/$totalOps):\n$f", progress)
-            
-            val remotePath = "Music/$f"
-            val remoteDir = remotePath.substringBeforeLast('/', "")
-            if (remoteDir.isNotEmpty()) {
-                ssh.startSession().use { session -> session.exec("mkdir -p \"$remoteDir\"").join(5, java.util.concurrent.TimeUnit.SECONDS) }
-            }
-            
-            if (useSdCard && safRoot != null) {
-                val safFile = getOrCreateSafFile(safRoot, f)
-                sftp.put(SafSourceFile(activity.contentResolver, safFile), remotePath)
-            } else {
-                val localPath = File(standardDir, f).absolutePath
-                sftp.put(localPath, remotePath)
-            }
-            
-            val localTime = localMap[f]?.first ?: 0L
-            sftp.setattr(remotePath, FileAttributes.Builder().withAtimeMtime(localTime, localTime).build())
-            currentOp++
-        }
-        
-        // DOWNLOADS
-        for (f in toDownload) {
-            val progress = currentOp.toFloat() / totalOps.toFloat()
-            onProgress("Downloading (${currentOp + 1}/$totalOps):\n$f", progress)
-            
-            val remotePath = "Music/$f"
-            val remoteTime = remoteMap[f]?.first ?: 0L
-            
-            if (useSdCard && safRoot != null) {
-                val safFile = getOrCreateSafFile(safRoot, f)
-                sftp.get(remotePath, createSafDestFile(activity.contentResolver, safFile))
-                // Note: SAF doesn't easily let us alter lastModifiedTime, but SSHJ destination wrapper might ignore it.
-            } else {
-                val localPath = File(standardDir, f).absolutePath
-                File(localPath).parentFile?.mkdirs()
-                sftp.get(remotePath, localPath)
-                File(localPath).setLastModified(remoteTime * 1000L)
-            }
-            currentOp++
-        }
-        
-        sftp.close()
-        onProgress("Finished! Uploaded: ${toUpload.size}, Downloaded: ${toDownload.size}", 1f)
-    } finally {
-        ssh.disconnect()
     }
 }
