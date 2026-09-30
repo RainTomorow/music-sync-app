@@ -20,20 +20,21 @@ import kotlinx.coroutines.withContext
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.sftp.SFTPClient
 import net.schmizz.sshj.transport.verification.PromiscuousVerifier
+import net.schmizz.sshj.sftp.FileAttributes
 import java.io.File
 import java.security.Security
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import kotlin.system.exitProcess
 
+enum class SyncMode { PUSH, PULL, MERGE }
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         
-        // Fix Android's outdated BouncyCastle provider for SSHJ X25519
         Security.removeProvider("BC")
         Security.insertProviderAt(BouncyCastleProvider(), 1)
         
-        // Request broad storage permissions for Android 11+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (!Environment.isExternalStorageManager()) {
                 val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
@@ -64,15 +65,14 @@ fun SyncScreen(activity: MainActivity) {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Button(
-            onClick = {
-                if (isSyncing) return@Button
+        val doSync = { mode: SyncMode ->
+            if (!isSyncing) {
                 isSyncing = true
                 coroutineScope.launch {
                     try {
                         logs = "Connecting to Raspberry Pi..."
                         withContext(Dispatchers.IO) {
-                            syncMusic { progress ->
+                            syncMusic(mode) { progress ->
                                 logs = progress
                             }
                         }
@@ -85,47 +85,122 @@ fun SyncScreen(activity: MainActivity) {
                         isSyncing = false
                     }
                 }
-            },
-            modifier = Modifier.fillMaxWidth().height(60.dp),
-            enabled = !isSyncing
-        ) {
-            Text(if (isSyncing) "SYNCING..." else "SYNC MUSIC", style = MaterialTheme.typography.titleLarge)
+            }
         }
+
+        Button(onClick = { doSync(SyncMode.PUSH) }, modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp).height(50.dp), enabled = !isSyncing) {
+            Text("PUSH TO PI (Device -> Pi)")
+        }
+        Button(onClick = { doSync(SyncMode.PULL) }, modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp).height(50.dp), enabled = !isSyncing) {
+            Text("PULL FROM PI (Pi -> Device)")
+        }
+        Button(onClick = { doSync(SyncMode.MERGE) }, modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp).height(50.dp), enabled = !isSyncing) {
+            Text("MERGE (Two-Way Sync)")
+        }
+        
         Spacer(modifier = Modifier.height(20.dp))
         Text(text = logs, modifier = Modifier.padding(16.dp))
     }
 }
 
-suspend fun syncMusic(onProgress: suspend (String) -> Unit) {
+fun getRemoteFiles(sftp: SFTPClient, dir: String): Map<String, Long> {
+    val result = mutableMapOf<String, Long>()
+    try {
+        val files = sftp.ls(dir)
+        for (f in files) {
+            if (f.name == "." || f.name == "..") continue
+            val fullPath = "$dir/${f.name}"
+            if (f.isDirectory) {
+                result.putAll(getRemoteFiles(sftp, fullPath))
+            } else {
+                result[fullPath] = f.attributes.mtime ?: 0L
+            }
+        }
+    } catch(e: Exception) {}
+    return result
+}
+
+fun getLocalFiles(dir: File, basePath: String): Map<String, Long> {
+    val result = mutableMapOf<String, Long>()
+    val files = dir.listFiles() ?: return result
+    for (f in files) {
+        val relPath = if (basePath.isEmpty()) f.name else "$basePath/${f.name}"
+        if (f.isDirectory) {
+            result.putAll(getLocalFiles(f, relPath))
+        } else {
+            result[relPath] = f.lastModified() / 1000L
+        }
+    }
+    return result
+}
+
+suspend fun syncMusic(mode: SyncMode, onProgress: suspend (String) -> Unit) {
     val ssh = SSHClient()
     ssh.addHostKeyVerifier(PromiscuousVerifier())
     
     try {
-        // Use mDNS to automatically find the Pi without hardcoding a dynamic IP
-        ssh.connect("raspberrypi.local")
+        ssh.connect("raspberrypi.local") // You can swap this to "raspberrypi.local" if mDNS is reliable on your network
         ssh.authPassword("pi", "<password>")
         val sftp: SFTPClient = ssh.newSFTPClient()
         
         val localMusicDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "")
         if (!localMusicDir.exists()) localMusicDir.mkdirs()
         
-        val remoteFiles = sftp.ls("Music")
-        var count = 0
+        onProgress("Scanning local and remote directories...")
+        val remoteMap = getRemoteFiles(sftp, "Music").mapKeys { it.key.removePrefix("Music/") }
+        val localMap = getLocalFiles(localMusicDir, "")
         
-        for (remoteFile in remoteFiles) {
-            if (remoteFile.isDirectory) continue
-            val localFile = File(localMusicDir, remoteFile.name)
+        val allFiles = localMap.keys + remoteMap.keys
+        var uploads = 0
+        var downloads = 0
+        
+        for (f in allFiles) {
+            val localTime = localMap[f] ?: 0L
+            val remoteTime = remoteMap[f] ?: 0L
             
-            // If it's a new file or the server has a newer version, download it
-            val remoteTime = remoteFile.attributes.mtime
-            if (!localFile.exists() || (remoteTime != null && remoteTime > localFile.lastModified() / 1000)) {
-                onProgress("Downloading: ${remoteFile.name}")
-                sftp.get("Music/${remoteFile.name}", localFile.absolutePath)
-                count++
+            val localPath = File(localMusicDir, f).absolutePath
+            val remotePath = "Music/$f"
+            
+            var shouldUpload = false
+            var shouldDownload = false
+            
+            when (mode) {
+                SyncMode.PUSH -> {
+                    if (localTime > 0 && (remoteTime == 0L || localTime > remoteTime)) shouldUpload = true
+                }
+                SyncMode.PULL -> {
+                    if (remoteTime > 0 && (localTime == 0L || remoteTime > localTime)) shouldDownload = true
+                }
+                SyncMode.MERGE -> {
+                    if (localTime > 0 && remoteTime == 0L) shouldUpload = true
+                    else if (remoteTime > 0 && localTime == 0L) shouldDownload = true
+                    else if (localTime > remoteTime) shouldUpload = true
+                    else if (remoteTime > localTime) shouldDownload = true
+                }
+            }
+            
+            if (shouldUpload) {
+                onProgress("Uploading: $f")
+                val remoteDir = remotePath.substringBeforeLast('/', "")
+                if (remoteDir.isNotEmpty()) {
+                    ssh.exec("mkdir -p \"$remoteDir\"").join()
+                }
+                sftp.put(localPath, remotePath)
+                val attrs = FileAttributes.Builder().withAtimeMtime(localTime, localTime).build()
+                sftp.setattr(remotePath, attrs)
+                uploads++
+            }
+            
+            if (shouldDownload) {
+                onProgress("Downloading: $f")
+                File(localPath).parentFile?.mkdirs()
+                sftp.get(remotePath, localPath)
+                File(localPath).setLastModified(remoteTime * 1000L)
+                downloads++
             }
         }
         sftp.close()
-        onProgress("Downloaded $count new files.")
+        onProgress("Finished! Uploaded: $uploads, Downloaded: $downloads")
     } finally {
         ssh.disconnect()
     }
