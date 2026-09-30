@@ -57,6 +57,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun SyncScreen(activity: MainActivity) {
     var logs by remember { mutableStateOf("Ready to sync.") }
+    var progress by remember { mutableStateOf(0f) }
     var isSyncing by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
@@ -68,15 +69,18 @@ fun SyncScreen(activity: MainActivity) {
         val doSync = { mode: SyncMode ->
             if (!isSyncing) {
                 isSyncing = true
+                progress = 0f
                 coroutineScope.launch {
                     try {
                         logs = "Connecting to Raspberry Pi..."
                         withContext(Dispatchers.IO) {
-                            syncMusic(mode) { progress ->
-                                logs = progress
+                            syncMusic(mode) { status, percent ->
+                                logs = status
+                                progress = percent
                             }
                         }
                         logs = "Sync complete! Closing app..."
+                        progress = 1f
                         kotlinx.coroutines.delay(1500)
                         activity.finishAffinity()
                         exitProcess(0)
@@ -99,6 +103,14 @@ fun SyncScreen(activity: MainActivity) {
         }
         
         Spacer(modifier = Modifier.height(20.dp))
+        if (isSyncing && progress > 0f && progress < 1f) {
+            LinearProgressIndicator(
+                progress = progress,
+                modifier = Modifier.fillMaxWidth().height(8.dp),
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+        }
         Text(text = logs, modifier = Modifier.padding(16.dp))
     }
 }
@@ -134,7 +146,7 @@ fun getLocalFiles(dir: File, basePath: String): Map<String, Long> {
     return result
 }
 
-suspend fun syncMusic(mode: SyncMode, onProgress: suspend (String) -> Unit) {
+suspend fun syncMusic(mode: SyncMode, onProgress: suspend (String, Float) -> Unit) {
     val ssh = SSHClient()
     ssh.addHostKeyVerifier(PromiscuousVerifier())
     
@@ -146,63 +158,81 @@ suspend fun syncMusic(mode: SyncMode, onProgress: suspend (String) -> Unit) {
         val localMusicDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "")
         if (!localMusicDir.exists()) localMusicDir.mkdirs()
         
-        onProgress("Scanning local and remote directories...")
+        onProgress("Scanning local and remote directories...", 0f)
         val remoteMap = getRemoteFiles(sftp, "Music").mapKeys { it.key.removePrefix("Music/") }
         val localMap = getLocalFiles(localMusicDir, "")
         
         val allFiles = localMap.keys + remoteMap.keys
-        var uploads = 0
-        var downloads = 0
+        
+        val toUpload = mutableListOf<String>()
+        val toDownload = mutableListOf<String>()
         
         for (f in allFiles) {
             val localTime = localMap[f] ?: 0L
             val remoteTime = remoteMap[f] ?: 0L
             
+            when (mode) {
+                SyncMode.PUSH -> {
+                    if (localTime > 0 && (remoteTime == 0L || localTime > remoteTime)) toUpload.add(f)
+                }
+                SyncMode.PULL -> {
+                    if (remoteTime > 0 && (localTime == 0L || remoteTime > localTime)) toDownload.add(f)
+                }
+                SyncMode.MERGE -> {
+                    if (localTime > 0 && remoteTime == 0L) toUpload.add(f)
+                    else if (remoteTime > 0 && localTime == 0L) toDownload.add(f)
+                    else if (localTime > remoteTime) toUpload.add(f)
+                    else if (remoteTime > localTime) toDownload.add(f)
+                }
+            }
+        }
+        
+        val totalOps = toUpload.size + toDownload.size
+        var currentOp = 0
+        
+        if (totalOps == 0) {
+            onProgress("Everything is up to date!", 1f)
+            return
+        }
+
+        for (f in toUpload) {
+            val progress = currentOp.toFloat() / totalOps.toFloat()
+            onProgress("Uploading (${currentOp + 1}/$totalOps):\n$f", progress)
+            
+            val localPath = File(localMusicDir, f).absolutePath
+            val remotePath = "Music/$f"
+            val remoteDir = remotePath.substringBeforeLast('/', "")
+            
+            if (remoteDir.isNotEmpty()) {
+                ssh.startSession().use { session ->
+                    session.exec("mkdir -p \"$remoteDir\"").join(5, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            }
+            sftp.put(localPath, remotePath)
+            
+            val localTime = localMap[f] ?: 0L
+            val attrs = FileAttributes.Builder().withAtimeMtime(localTime, localTime).build()
+            sftp.setattr(remotePath, attrs)
+            currentOp++
+        }
+        
+        for (f in toDownload) {
+            val progress = currentOp.toFloat() / totalOps.toFloat()
+            onProgress("Downloading (${currentOp + 1}/$totalOps):\n$f", progress)
+            
             val localPath = File(localMusicDir, f).absolutePath
             val remotePath = "Music/$f"
             
-            var shouldUpload = false
-            var shouldDownload = false
+            File(localPath).parentFile?.mkdirs()
+            sftp.get(remotePath, localPath)
             
-            when (mode) {
-                SyncMode.PUSH -> {
-                    if (localTime > 0 && (remoteTime == 0L || localTime > remoteTime)) shouldUpload = true
-                }
-                SyncMode.PULL -> {
-                    if (remoteTime > 0 && (localTime == 0L || remoteTime > localTime)) shouldDownload = true
-                }
-                SyncMode.MERGE -> {
-                    if (localTime > 0 && remoteTime == 0L) shouldUpload = true
-                    else if (remoteTime > 0 && localTime == 0L) shouldDownload = true
-                    else if (localTime > remoteTime) shouldUpload = true
-                    else if (remoteTime > localTime) shouldDownload = true
-                }
-            }
-            
-            if (shouldUpload) {
-                onProgress("Uploading: $f")
-                val remoteDir = remotePath.substringBeforeLast('/', "")
-                if (remoteDir.isNotEmpty()) {
-                    ssh.startSession().use { session ->
-                        session.exec("mkdir -p \"$remoteDir\"").join(5, java.util.concurrent.TimeUnit.SECONDS)
-                    }
-                }
-                sftp.put(localPath, remotePath)
-                val attrs = FileAttributes.Builder().withAtimeMtime(localTime, localTime).build()
-                sftp.setattr(remotePath, attrs)
-                uploads++
-            }
-            
-            if (shouldDownload) {
-                onProgress("Downloading: $f")
-                File(localPath).parentFile?.mkdirs()
-                sftp.get(remotePath, localPath)
-                File(localPath).setLastModified(remoteTime * 1000L)
-                downloads++
-            }
+            val remoteTime = remoteMap[f] ?: 0L
+            File(localPath).setLastModified(remoteTime * 1000L)
+            currentOp++
         }
+        
         sftp.close()
-        onProgress("Finished! Uploaded: $uploads, Downloaded: $downloads")
+        onProgress("Finished! Uploaded: ${toUpload.size}, Downloaded: ${toDownload.size}", 1f)
     } finally {
         ssh.disconnect()
     }
