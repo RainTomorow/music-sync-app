@@ -115,8 +115,8 @@ fun SyncScreen(activity: MainActivity) {
     }
 }
 
-fun getRemoteFiles(sftp: SFTPClient, dir: String): Map<String, Long> {
-    val result = mutableMapOf<String, Long>()
+fun getRemoteFiles(sftp: SFTPClient, dir: String): Map<String, Pair<Long, Long>> {
+    val result = mutableMapOf<String, Pair<Long, Long>>()
     try {
         val files = sftp.ls(dir)
         for (f in files) {
@@ -125,22 +125,22 @@ fun getRemoteFiles(sftp: SFTPClient, dir: String): Map<String, Long> {
             if (f.isDirectory) {
                 result.putAll(getRemoteFiles(sftp, fullPath))
             } else {
-                result[fullPath] = f.attributes.mtime ?: 0L
+                result[fullPath] = Pair(f.attributes.mtime ?: 0L, f.attributes.size ?: 0L)
             }
         }
     } catch(e: Exception) {}
     return result
 }
 
-fun getLocalFiles(dir: File, basePath: String): Map<String, Long> {
-    val result = mutableMapOf<String, Long>()
+fun getLocalFiles(dir: File, basePath: String): Map<String, Pair<Long, Long>> {
+    val result = mutableMapOf<String, Pair<Long, Long>>()
     val files = dir.listFiles() ?: return result
     for (f in files) {
         val relPath = if (basePath.isEmpty()) f.name else "$basePath/${f.name}"
         if (f.isDirectory) {
             result.putAll(getLocalFiles(f, relPath))
         } else {
-            result[relPath] = f.lastModified() / 1000L
+            result[relPath] = Pair(f.lastModified() / 1000L, f.length())
         }
     }
     return result
@@ -168,21 +168,29 @@ suspend fun syncMusic(mode: SyncMode, onProgress: suspend (String, Float) -> Uni
         val toDownload = mutableListOf<String>()
         
         for (f in allFiles) {
-            val localTime = localMap[f] ?: 0L
-            val remoteTime = remoteMap[f] ?: 0L
+            val localPair = localMap[f] ?: Pair(0L, 0L)
+            val remotePair = remoteMap[f] ?: Pair(0L, 0L)
+            
+            val localTime = localPair.first
+            val localSize = localPair.second
+            val remoteTime = remotePair.first
+            val remoteSize = remotePair.second
+            
+            val isMismatch = (localSize != remoteSize) && (localTime > 0L && remoteTime > 0L)
             
             when (mode) {
                 SyncMode.PUSH -> {
-                    if (localTime > 0 && (remoteTime == 0L || localTime > remoteTime)) toUpload.add(f)
+                    if (localTime > 0L && (remoteTime == 0L || localTime > remoteTime || isMismatch)) toUpload.add(f)
                 }
                 SyncMode.PULL -> {
-                    if (remoteTime > 0 && (localTime == 0L || remoteTime > localTime)) toDownload.add(f)
+                    if (remoteTime > 0L && (localTime == 0L || remoteTime > localTime || isMismatch)) toDownload.add(f)
                 }
                 SyncMode.MERGE -> {
-                    if (localTime > 0 && remoteTime == 0L) toUpload.add(f)
-                    else if (remoteTime > 0 && localTime == 0L) toDownload.add(f)
+                    if (localTime > 0L && remoteTime == 0L) toUpload.add(f)
+                    else if (remoteTime > 0L && localTime == 0L) toDownload.add(f)
                     else if (localTime > remoteTime) toUpload.add(f)
                     else if (remoteTime > localTime) toDownload.add(f)
+                    else if (isMismatch) toUpload.add(f) // Default to local if timestamps match but size differs
                 }
             }
         }
