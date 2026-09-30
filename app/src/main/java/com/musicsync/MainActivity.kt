@@ -26,6 +26,7 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.sftp.SFTPClient
 import net.schmizz.sshj.xfer.LocalDestFile
 import net.schmizz.sshj.xfer.LocalSourceFile
+import net.schmizz.sshj.xfer.LocalFileFilter
 import net.schmizz.sshj.transport.verification.PromiscuousVerifier
 import net.schmizz.sshj.sftp.FileAttributes
 import java.io.File
@@ -234,7 +235,7 @@ class SafSourceFile(val contentResolver: ContentResolver, val file: DocumentFile
     override fun getName() = file.name!!
     override fun getLength() = file.length()
     override fun getInputStream() = contentResolver.openInputStream(file.uri)!!
-    override fun getChildren() = emptyList<LocalSourceFile>()
+    override fun getChildren(filter: LocalFileFilter?) = mutableListOf<LocalSourceFile>()
     override fun isFile() = true
     override fun isDirectory() = false
     override fun providesAtimeMtime() = false
@@ -245,12 +246,12 @@ class SafSourceFile(val contentResolver: ContentResolver, val file: DocumentFile
 
 fun createSafDestFile(contentResolver: ContentResolver, docFile: DocumentFile): LocalDestFile {
     return object : LocalDestFile {
-        override fun getOutputStream(append: Boolean): OutputStream = contentResolver.openOutputStream(docFile.uri, if (append) "wa" else "w")!!
+        override fun getOutputStream(): OutputStream = contentResolver.openOutputStream(docFile.uri, "w")!!
         override fun getChild(name: String): LocalDestFile {
             val newFile = docFile.findFile(name) ?: docFile.createFile("application/octet-stream", name)!!
             return createSafDestFile(contentResolver, newFile)
         }
-        override fun getTargetFile(): LocalDestFile = this
+        override fun getTargetDirectory(): LocalDestFile = this
         override fun setPermissions(perms: Int) {}
         override fun setLastAccessedTime(t: Long) {}
         override fun setLastModifiedTime(t: Long) {}
