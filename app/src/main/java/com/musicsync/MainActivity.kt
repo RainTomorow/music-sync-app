@@ -241,7 +241,9 @@ class SafSourceFile(val contentResolver: ContentResolver, val file: DocumentFile
 
 fun createSafDestFile(contentResolver: ContentResolver, docFile: DocumentFile): InMemoryDestFile {
     return object : InMemoryDestFile() {
-        override fun getOutputStream(): OutputStream = contentResolver.openOutputStream(docFile.uri, "w")!!
+        override fun getOutputStream(): OutputStream = getOutputStream(false)
+        override fun getOutputStream(append: Boolean): OutputStream =
+            contentResolver.openOutputStream(docFile.uri, if (append) "wa" else "w")!!
         override fun getLength(): Long = docFile.length()
     }
 }
