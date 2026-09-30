@@ -183,7 +183,9 @@ suspend fun syncMusic(mode: SyncMode, onProgress: suspend (String) -> Unit) {
                 onProgress("Uploading: $f")
                 val remoteDir = remotePath.substringBeforeLast('/', "")
                 if (remoteDir.isNotEmpty()) {
-                    ssh.exec("mkdir -p \"$remoteDir\"").join()
+                    ssh.startSession().use { session ->
+                        session.exec("mkdir -p \"$remoteDir\"").join(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
                 }
                 sftp.put(localPath, remotePath)
                 val attrs = FileAttributes.Builder().withAtimeMtime(localTime, localTime).build()
