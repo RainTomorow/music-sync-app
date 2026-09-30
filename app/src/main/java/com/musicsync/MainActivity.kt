@@ -24,8 +24,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.sftp.SFTPClient
-import net.schmizz.sshj.sftp.LocalDestFile
-import net.schmizz.sshj.sftp.LocalSourceFile
+import net.schmizz.sshj.xfer.LocalDestFile
+import net.schmizz.sshj.xfer.LocalSourceFile
 import net.schmizz.sshj.transport.verification.PromiscuousVerifier
 import net.schmizz.sshj.sftp.FileAttributes
 import java.io.File
