@@ -161,7 +161,8 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
             val remotePath = "Music/$f"
             val remoteDir = remotePath.substringBeforeLast('/', "")
             if (remoteDir.isNotEmpty()) {
-                ssh.startSession().use { session -> session.exec("mkdir -p \"$remoteDir\"").join(5, java.util.concurrent.TimeUnit.SECONDS) }
+                val escapedDir = remoteDir.replace("'", "'\\''")
+                ssh.startSession().use { session -> session.exec("mkdir -p '$escapedDir'").join(5, java.util.concurrent.TimeUnit.SECONDS) }
             }
             
             if (useSdCard && safRoot != null) {
