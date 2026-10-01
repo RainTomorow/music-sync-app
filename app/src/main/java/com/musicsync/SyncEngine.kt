@@ -159,6 +159,7 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
             onProgress("Uploading (${currentOp + 1}/$totalOps):\n$f", progress)
             
             val remotePath = "Music/$f"
+            val tmpRemotePath = "$remotePath.tmp"
             val remoteDir = remotePath.substringBeforeLast('/', "")
             if (remoteDir.isNotEmpty()) {
                 val escapedDir = remoteDir.replace("'", "'\\''")
@@ -167,11 +168,14 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
             
             if (useSdCard && safRoot != null) {
                 val safFile = getOrCreateSafFile(safRoot, f)
-                sftp.put(SafSourceFile(context.contentResolver, safFile), remotePath)
+                sftp.put(SafSourceFile(context.contentResolver, safFile), tmpRemotePath)
             } else {
                 val localPath = File(standardDir, f).absolutePath
-                sftp.put(localPath, remotePath)
+                sftp.put(localPath, tmpRemotePath)
             }
+            
+            try { sftp.rm(remotePath) } catch (e: Exception) {}
+            sftp.rename(tmpRemotePath, remotePath)
             
             val localTime = localMap[f]?.first ?: 0L
             sftp.setattr(remotePath, FileAttributes.Builder().withAtimeMtime(localTime, localTime).build())
@@ -188,13 +192,18 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
             
             if (useSdCard && safRoot != null) {
                 val safFile = getOrCreateSafFile(safRoot, f)
+                // Note: For SAF we download straight to the file because DocumentFile renaming is complex
                 sftp.get(remotePath, createSafDestFile(context.contentResolver, safFile))
-                // Note: SAF doesn't easily let us alter lastModifiedTime, but SSHJ destination wrapper might ignore it.
             } else {
                 val localPath = File(standardDir, f).absolutePath
+                val tmpLocalPath = "$localPath.tmp"
                 File(localPath).parentFile?.mkdirs()
-                sftp.get(remotePath, localPath)
-                File(localPath).setLastModified(remoteTime * 1000L)
+                sftp.get(remotePath, tmpLocalPath)
+                val tmpFile = File(tmpLocalPath)
+                val targetFile = File(localPath)
+                if (targetFile.exists()) targetFile.delete()
+                tmpFile.renameTo(targetFile)
+                targetFile.setLastModified(remoteTime * 1000L)
             }
             currentOp++
         }
