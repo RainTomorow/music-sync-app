@@ -18,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -168,29 +169,100 @@ fun SyncScreen(activity: MainActivity, prefs: android.content.SharedPreferences)
 @Composable
 fun ConflictScreen(conflicts: List<Conflict>) {
     val resolved = remember { mutableStateMapOf<String, Boolean>() }
+    val sdf = remember { java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()) }
+    
+    fun formatSize(b: Long): String {
+        return if (b >= 1048576) String.format("%.2f MB", b / 1048576.0) else "${b / 1024} KB"
+    }
     
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Text("Conflicts Found", style = MaterialTheme.typography.headlineMedium)
         Text("Select which version to keep for each file.")
-        Spacer(modifier = Modifier.height(16.dp))
+        
+        Spacer(modifier = Modifier.height(12.dp))
+        
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { conflicts.forEach { resolved[it.file] = true } },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("All Local")
+            }
+            OutlinedButton(
+                onClick = { conflicts.forEach { resolved[it.file] = false } },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("All Remote")
+            }
+        }
+        
+        Spacer(modifier = Modifier.height(12.dp))
         
         androidx.compose.foundation.lazy.LazyColumn(modifier = Modifier.weight(1f)) {
             items(conflicts.size) { i ->
                 val c = conflicts[i]
                 Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                    Column(modifier = Modifier.padding(8.dp)) {
-                        Text(c.file, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            RadioButton(selected = resolved[c.file] == true, onClick = { resolved[c.file] = true })
-                            Text("Local", fontSize = androidx.compose.ui.unit.TextUnit(14f, androidx.compose.ui.unit.TextUnitType.Sp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            RadioButton(selected = resolved[c.file] == false, onClick = { resolved[c.file] = false })
-                            Text("Remote", fontSize = androidx.compose.ui.unit.TextUnit(14f, androidx.compose.ui.unit.TextUnitType.Sp))
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(c.file, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+                        Spacer(modifier = Modifier.height(8.dp))
+                        
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            // Local Box
+                            val isLocalSelected = resolved[c.file] == true
+                            val isLocalNewer = c.localTime > c.remoteTime
+                            Card(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .androidx.compose.foundation.clickable { resolved[c.file] = true },
+                                colors = CardDefaults.cardColors(
+                                    containerColor = if (isLocalSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                            ) {
+                                Column(modifier = Modifier.padding(8.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        RadioButton(selected = isLocalSelected, onClick = { resolved[c.file] = true })
+                                        Text(
+                                            "Local" + if (isLocalNewer) " (Newer)" else "",
+                                            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                                            fontSize = 13.sp
+                                        )
+                                    }
+                                    Text("Size: ${formatSize(c.localSize)} (${c.localSize} B)", fontSize = 11.sp)
+                                    Text("Date: ${sdf.format(java.util.Date(c.localTime * 1000L))}", fontSize = 11.sp)
+                                }
+                            }
+                            
+                            // Remote Box
+                            val isRemoteSelected = resolved[c.file] == false
+                            val isRemoteNewer = c.remoteTime > c.localTime
+                            Card(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .androidx.compose.foundation.clickable { resolved[c.file] = false },
+                                colors = CardDefaults.cardColors(
+                                    containerColor = if (isRemoteSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                            ) {
+                                Column(modifier = Modifier.padding(8.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        RadioButton(selected = isRemoteSelected, onClick = { resolved[c.file] = false })
+                                        Text(
+                                            "Remote" + if (isRemoteNewer) " (Newer)" else "",
+                                            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                                            fontSize = 13.sp
+                                        )
+                                    }
+                                    Text("Size: ${formatSize(c.remoteSize)} (${c.remoteSize} B)", fontSize = 11.sp)
+                                    Text("Date: ${sdf.format(java.util.Date(c.remoteTime * 1000L))}", fontSize = 11.sp)
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+        
+        Spacer(modifier = Modifier.height(12.dp))
         
         Button(
             onClick = {
@@ -199,7 +271,8 @@ fun ConflictScreen(conflicts: List<Conflict>) {
             },
             modifier = Modifier.fillMaxWidth().height(50.dp)
         ) {
-            Text("Resolve & Continue Sync")
+            val remaining = conflicts.count { !resolved.containsKey(it.file) }
+            Text(if (remaining > 0) "Resolve & Continue ($remaining unselected)" else "Resolve & Continue Sync")
         }
     }
 }
