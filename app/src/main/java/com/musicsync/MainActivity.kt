@@ -93,6 +93,13 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun SyncScreen(activity: MainActivity, prefs: android.content.SharedPreferences) {
+    val pendingConflicts by SyncState.pendingConflicts.collectAsState()
+    
+    if (pendingConflicts != null) {
+        ConflictScreen(pendingConflicts!!)
+        return
+    }
+
     val logs by SyncState.logs.collectAsState()
     val progress by SyncState.progress.collectAsState()
     val isSyncing by SyncState.isSyncing.collectAsState()
@@ -157,3 +164,43 @@ fun SyncScreen(activity: MainActivity, prefs: android.content.SharedPreferences)
         Text(text = logs, modifier = Modifier.padding(16.dp))
     }
 }
+
+@Composable
+fun ConflictScreen(conflicts: List<Conflict>) {
+    val resolved = remember { mutableStateMapOf<String, Boolean>() }
+    
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        Text("Conflicts Found", style = MaterialTheme.typography.headlineMedium)
+        Text("Select which version to keep for each file.")
+        Spacer(modifier = Modifier.height(16.dp))
+        
+        androidx.compose.foundation.lazy.LazyColumn(modifier = Modifier.weight(1f)) {
+            items(conflicts.size) { i ->
+                val c = conflicts[i]
+                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                    Column(modifier = Modifier.padding(8.dp)) {
+                        Text(c.file, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = resolved[c.file] == true, onClick = { resolved[c.file] = true })
+                            Text("Keep Local (${c.localSize / 1024} KB)")
+                            Spacer(modifier = Modifier.width(16.dp))
+                            RadioButton(selected = resolved[c.file] == false, onClick = { resolved[c.file] = false })
+                            Text("Keep Remote (${c.remoteSize / 1024} KB)")
+                        }
+                    }
+                }
+            }
+        }
+        
+        Button(
+            onClick = {
+                SyncState.resolvedConflicts = resolved.toMap()
+                SyncState.pendingConflicts.value = null
+            },
+            modifier = Modifier.fillMaxWidth().height(50.dp)
+        ) {
+            Text("Resolve & Continue Sync")
+        }
+    }
+}
+

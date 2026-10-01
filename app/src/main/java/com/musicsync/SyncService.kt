@@ -42,10 +42,16 @@ class SyncService : Service() {
         val sdCardUriStr = intent.getStringExtra("SD_URI")
         val sdCardUri = sdCardUriStr?.let { Uri.parse(it) }
 
+        val pendingIntent = android.app.PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), 
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+
         val initialNotification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Music Sync")
             .setContentText("Starting sync...")
             .setSmallIcon(android.R.drawable.ic_popup_sync)
+            .setContentIntent(pendingIntent)
             .setProgress(100, 0, true)
             .build()
         
@@ -58,6 +64,7 @@ class SyncService : Service() {
                 val builder = NotificationCompat.Builder(this@SyncService, CHANNEL_ID)
                     .setContentTitle("Music Sync")
                     .setSmallIcon(android.R.drawable.ic_popup_sync)
+                    .setContentIntent(pendingIntent)
                     .setOngoing(true)
 
                 syncMusic(this@SyncService, sdCardUri, useSdCard, mode) { status, percent ->

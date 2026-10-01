@@ -123,6 +123,7 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
         val allFiles = localMap.keys + remoteMap.keys
         val toUpload = mutableListOf<String>()
         val toDownload = mutableListOf<String>()
+        val conflicts = mutableListOf<Conflict>()
         
         for (f in allFiles) {
             val localPair = localMap[f] ?: Pair(0L, 0L)
@@ -131,17 +132,40 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
             val localSize = localPair.second
             val remoteTime = remotePair.first
             val remoteSize = remotePair.second
-            val isMismatch = (localSize != remoteSize) && (localTime > 0L && remoteTime > 0L)
             
-            when (mode) {
-                SyncMode.PUSH -> { if (localTime > 0L && (remoteTime == 0L || localTime > remoteTime || isMismatch)) toUpload.add(f) }
-                SyncMode.PULL -> { if (remoteTime > 0L && (localTime == 0L || remoteTime > localTime || isMismatch)) toDownload.add(f) }
-                SyncMode.MERGE -> {
-                    if (localTime > 0L && remoteTime == 0L) toUpload.add(f)
-                    else if (remoteTime > 0L && localTime == 0L) toDownload.add(f)
-                    else if (localTime > remoteTime) toUpload.add(f)
-                    else if (remoteTime > localTime) toDownload.add(f)
-                    else if (isMismatch) toUpload.add(f) 
+            val existsBoth = localTime > 0L && remoteTime > 0L
+            val isDifferent = localSize != remoteSize || kotlin.math.abs(localTime - remoteTime) > 2L
+            
+            if (mode == SyncMode.MERGE && existsBoth && isDifferent) {
+                conflicts.add(Conflict(f, localTime, remoteTime, localSize, remoteSize))
+            } else {
+                when (mode) {
+                    SyncMode.PUSH -> { if (localTime > 0L && (remoteTime == 0L || isDifferent)) toUpload.add(f) }
+                    SyncMode.PULL -> { if (remoteTime > 0L && (localTime == 0L || isDifferent)) toDownload.add(f) }
+                    SyncMode.MERGE -> {
+                        if (localTime > 0L && remoteTime == 0L) toUpload.add(f)
+                        else if (remoteTime > 0L && localTime == 0L) toDownload.add(f)
+                    }
+                }
+            }
+        }
+        
+        if (conflicts.isNotEmpty()) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                SyncState.pendingConflicts.value = conflicts
+            }
+            onProgress("Action Required: ${conflicts.size} conflicts found. Check the app to resolve.", 0f)
+            
+            while (SyncState.pendingConflicts.value != null) {
+                kotlinx.coroutines.delay(1000)
+            }
+            
+            val resolved = SyncState.resolvedConflicts ?: emptyMap()
+            for (c in conflicts) {
+                if (resolved[c.file] == true) {
+                    toUpload.add(c.file)
+                } else if (resolved[c.file] == false) {
+                    toDownload.add(c.file)
                 }
             }
         }
