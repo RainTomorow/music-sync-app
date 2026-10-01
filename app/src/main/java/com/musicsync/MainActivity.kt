@@ -182,10 +182,10 @@ fun ConflictScreen(conflicts: List<Conflict>) {
                         Text(c.file, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             RadioButton(selected = resolved[c.file] == true, onClick = { resolved[c.file] = true })
-                            Text("Keep Local (${c.localSize / 1024} KB)")
-                            Spacer(modifier = Modifier.width(16.dp))
+                            Text("Local", fontSize = androidx.compose.ui.unit.TextUnit(14f, androidx.compose.ui.unit.TextUnitType.Sp))
+                            Spacer(modifier = Modifier.width(8.dp))
                             RadioButton(selected = resolved[c.file] == false, onClick = { resolved[c.file] = false })
-                            Text("Keep Remote (${c.remoteSize / 1024} KB)")
+                            Text("Remote", fontSize = androidx.compose.ui.unit.TextUnit(14f, androidx.compose.ui.unit.TextUnitType.Sp))
                         }
                     }
                 }

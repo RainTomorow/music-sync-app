@@ -152,7 +152,13 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
             val remoteSize = remotePair.second
             
             val existsBoth = localTime > 0L && remoteTime > 0L
-            val isDifferent = localSize != remoteSize || kotlin.math.abs(localTime - remoteTime) > 2L
+            val isPlaylistFile = f.endsWith(".m3u", true) || f.endsWith(".m3u8", true)
+            
+            val isDifferent = if (isPlaylistFile) {
+                kotlin.math.abs(localTime - remoteTime) > 2L
+            } else {
+                localSize != remoteSize || kotlin.math.abs(localTime - remoteTime) > 2L
+            }
             
             if (mode == SyncMode.MERGE && existsBoth && isDifferent) {
                 conflicts.add(Conflict(f, localTime, remoteTime, localSize, remoteSize))
