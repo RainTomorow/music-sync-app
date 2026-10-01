@@ -13,6 +13,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -213,7 +214,7 @@ fun ConflictScreen(conflicts: List<Conflict>) {
                             Card(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .androidx.compose.foundation.clickable { resolved[c.file] = true },
+                                    .clickable { resolved[c.file] = true },
                                 colors = CardDefaults.cardColors(
                                     containerColor = if (isLocalSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
                                 )
@@ -238,7 +239,7 @@ fun ConflictScreen(conflicts: List<Conflict>) {
                             Card(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .androidx.compose.foundation.clickable { resolved[c.file] = false },
+                                    .clickable { resolved[c.file] = false },
                                 colors = CardDefaults.cardColors(
                                     containerColor = if (isRemoteSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
                                 )
