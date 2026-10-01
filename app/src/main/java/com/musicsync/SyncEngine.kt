@@ -84,8 +84,8 @@ class SafSourceFile(val contentResolver: ContentResolver, val file: DocumentFile
     override fun getInputStream() = contentResolver.openInputStream(file.uri)!!
 }
 
-class StringSourceFile(val name: String, val content: String) : InMemorySourceFile() {
-    override fun getName() = name
+class StringSourceFile(private val fileName: String, val content: String) : InMemorySourceFile() {
+    override fun getName() = fileName
     override fun getLength() = content.toByteArray().size.toLong()
     override fun getInputStream() = java.io.ByteArrayInputStream(content.toByteArray())
 }
