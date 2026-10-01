@@ -84,6 +84,24 @@ class SafSourceFile(val contentResolver: ContentResolver, val file: DocumentFile
     override fun getInputStream() = contentResolver.openInputStream(file.uri)!!
 }
 
+class StringSourceFile(val name: String, val content: String) : InMemorySourceFile() {
+    override fun getName() = name
+    override fun getLength() = content.toByteArray().size.toLong()
+    override fun getInputStream() = java.io.ByteArrayInputStream(content.toByteArray())
+}
+
+fun convertToRelativePath(line: String, knownPaths: Set<String>): String {
+    val norm = line.replace("\\", "/")
+    for (rel in knownPaths) {
+        if (norm.endsWith(rel.replace("\\", "/"), ignoreCase = true)) {
+            return rel
+        }
+    }
+    val idx = norm.lastIndexOf("/Music/", ignoreCase = true)
+    if (idx != -1) return norm.substring(idx + 7)
+    return line
+}
+
 fun createSafDestFile(contentResolver: ContentResolver, docFile: DocumentFile): InMemoryDestFile {
     return object : InMemoryDestFile() {
         override fun getOutputStream(): OutputStream = getOutputStream(false)
@@ -190,12 +208,31 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
                 ssh.startSession().use { session -> session.exec("mkdir -p '$escapedDir'").join(5, java.util.concurrent.TimeUnit.SECONDS) }
             }
             
-            if (useSdCard && safRoot != null) {
-                val safFile = getOrCreateSafFile(safRoot, f)
-                sftp.put(SafSourceFile(context.contentResolver, safFile), tmpRemotePath)
+            val isPlaylist = f.endsWith(".m3u", true) || f.endsWith(".m3u8", true)
+            
+            if (isPlaylist) {
+                val content = if (useSdCard && safRoot != null) {
+                    val safFile = getOrCreateSafFile(safRoot, f)
+                    context.contentResolver.openInputStream(safFile.uri)?.bufferedReader()?.use { it.readText() } ?: ""
+                } else {
+                    val localPath = File(standardDir, f).absolutePath
+                    File(localPath).readText()
+                }
+                
+                val processed = content.split("\n").joinToString("\n") { line ->
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty() || trimmed.startsWith("#")) trimmed
+                    else convertToRelativePath(trimmed, allFiles)
+                }
+                sftp.put(StringSourceFile(File(f).name, processed), tmpRemotePath)
             } else {
-                val localPath = File(standardDir, f).absolutePath
-                sftp.put(localPath, tmpRemotePath)
+                if (useSdCard && safRoot != null) {
+                    val safFile = getOrCreateSafFile(safRoot, f)
+                    sftp.put(SafSourceFile(context.contentResolver, safFile), tmpRemotePath)
+                } else {
+                    val localPath = File(standardDir, f).absolutePath
+                    sftp.put(localPath, tmpRemotePath)
+                }
             }
             
             try { sftp.rm(remotePath) } catch (e: Exception) {}
@@ -214,20 +251,57 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
             val remotePath = "Music/$f"
             val remoteTime = remoteMap[f]?.first ?: 0L
             
-            if (useSdCard && safRoot != null) {
-                val safFile = getOrCreateSafFile(safRoot, f)
-                // Note: For SAF we download straight to the file because DocumentFile renaming is complex
-                sftp.get(remotePath, createSafDestFile(context.contentResolver, safFile))
+            val isPlaylist = f.endsWith(".m3u", true) || f.endsWith(".m3u8", true)
+            
+            if (isPlaylist) {
+                val tempFile = File.createTempFile("playlist", ".m3u", context.cacheDir)
+                sftp.get(remotePath, tempFile.absolutePath)
+                val content = tempFile.readText()
+                tempFile.delete()
+                
+                val rootPrefix = if (useSdCard && sdCardUri != null) {
+                    val pathStr = sdCardUri.path ?: ""
+                    val volId = pathStr.substringAfter("/tree/").substringBefore(":")
+                    if (volId == "primary") "/storage/emulated/0/Music/" else "/storage/$volId/Music/"
+                } else {
+                    File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "").absolutePath + "/"
+                }
+                
+                val processed = content.split("\n").joinToString("\n") { line ->
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty() || trimmed.startsWith("#")) trimmed
+                    else {
+                        val norm = trimmed.replace("\\", "/")
+                        if (norm.startsWith("/")) norm else rootPrefix + norm
+                    }
+                }
+                
+                if (useSdCard && safRoot != null) {
+                    val safFile = getOrCreateSafFile(safRoot, f)
+                    context.contentResolver.openOutputStream(safFile.uri)?.use { it.write(processed.toByteArray()) }
+                } else {
+                    val localPath = File(standardDir, f).absolutePath
+                    val targetFile = File(localPath)
+                    targetFile.parentFile?.mkdirs()
+                    targetFile.writeText(processed)
+                    targetFile.setLastModified(remoteTime * 1000L)
+                }
             } else {
-                val localPath = File(standardDir, f).absolutePath
-                val tmpLocalPath = "$localPath.tmp"
-                File(localPath).parentFile?.mkdirs()
-                sftp.get(remotePath, tmpLocalPath)
-                val tmpFile = File(tmpLocalPath)
-                val targetFile = File(localPath)
-                if (targetFile.exists()) targetFile.delete()
-                tmpFile.renameTo(targetFile)
-                targetFile.setLastModified(remoteTime * 1000L)
+                if (useSdCard && safRoot != null) {
+                    val safFile = getOrCreateSafFile(safRoot, f)
+                    // Note: For SAF we download straight to the file because DocumentFile renaming is complex
+                    sftp.get(remotePath, createSafDestFile(context.contentResolver, safFile))
+                } else {
+                    val localPath = File(standardDir, f).absolutePath
+                    val tmpLocalPath = "$localPath.tmp"
+                    File(localPath).parentFile?.mkdirs()
+                    sftp.get(remotePath, tmpLocalPath)
+                    val tmpFile = File(tmpLocalPath)
+                    val targetFile = File(localPath)
+                    if (targetFile.exists()) targetFile.delete()
+                    tmpFile.renameTo(targetFile)
+                    targetFile.setLastModified(remoteTime * 1000L)
+                }
             }
             currentOp++
         }
