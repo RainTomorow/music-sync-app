@@ -16,20 +16,26 @@ import java.io.OutputStream
 
 // --- CORE SYNC ENGINE ---
 
+// Leftovers from interrupted atomic transfers; never treat them as real files.
+fun isTempFile(name: String) = name.endsWith(".tmp", ignoreCase = true)
+
 fun getRemoteFiles(sftp: SFTPClient, dir: String): Map<String, Pair<Long, Long>> {
     val result = mutableMapOf<String, Pair<Long, Long>>()
-    try {
-        val files = sftp.ls(dir)
-        for (f in files) {
-            if (f.name == "." || f.name == "..") continue
-            val fullPath = "$dir/${f.name}"
-            if (f.isDirectory) {
-                result.putAll(getRemoteFiles(sftp, fullPath))
-            } else {
-                result[fullPath] = Pair(f.attributes.mtime ?: 0L, f.attributes.size ?: 0L)
-            }
+    // Let listing failures abort the sync: a partial remote map would make MERGE/PUSH re-upload everything.
+    val files = try {
+        sftp.ls(dir)
+    } catch (e: Exception) {
+        throw java.io.IOException("Failed to list '$dir' on the Pi: ${e.message}", e)
+    }
+    for (f in files) {
+        if (f.name == "." || f.name == "..") continue
+        val fullPath = "$dir/${f.name}"
+        if (f.isDirectory) {
+            result.putAll(getRemoteFiles(sftp, fullPath))
+        } else if (!isTempFile(f.name)) {
+            result[fullPath] = Pair(f.attributes.mtime ?: 0L, f.attributes.size ?: 0L)
         }
-    } catch(e: Exception) {}
+    }
     return result
 }
 
@@ -40,7 +46,7 @@ fun getLocalFilesStandard(dir: File, basePath: String): Map<String, Pair<Long, L
         val relPath = if (basePath.isEmpty()) f.name else "$basePath/${f.name}"
         if (f.isDirectory) {
             result.putAll(getLocalFilesStandard(f, relPath))
-        } else {
+        } else if (!isTempFile(f.name)) {
             result[relPath] = Pair(f.lastModified() / 1000L, f.length())
         }
     }
@@ -55,7 +61,7 @@ fun getLocalFilesSaf(dir: DocumentFile, basePath: String): Map<String, Pair<Long
         val relPath = if (basePath.isEmpty()) f.name!! else "$basePath/${f.name}"
         if (f.isDirectory) {
             result.putAll(getLocalFilesSaf(f, relPath))
-        } else {
+        } else if (!isTempFile(f.name!!)) {
             result[relPath] = Pair(f.lastModified() / 1000L, f.length())
         }
     }
@@ -106,7 +112,8 @@ fun createSafDestFile(contentResolver: ContentResolver, docFile: DocumentFile): 
     return object : InMemoryDestFile() {
         override fun getOutputStream(): OutputStream = getOutputStream(false)
         override fun getOutputStream(append: Boolean): OutputStream =
-            contentResolver.openOutputStream(docFile.uri, if (append) "wa" else "w")!!
+            // "wt" (not "w"): some providers don't truncate on "w", leaving stale bytes at the end
+            contentResolver.openOutputStream(docFile.uri, if (append) "wa" else "wt")!!
         override fun getLength(): Long = docFile.length()
     }
 }
@@ -115,6 +122,9 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
     onProgress("Connecting to raspberrypi.local...", 0f)
     val ssh = SSHClient()
     ssh.addHostKeyVerifier(PromiscuousVerifier())
+    // Fail instead of hanging the foreground service forever if the Pi is offline or stalls mid-transfer
+    ssh.connectTimeout = 10_000
+    ssh.timeout = 30_000
     
     try {
         ssh.connect("raspberrypi.local") 
@@ -258,7 +268,8 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
             val remoteTime = remoteMap[f]?.first ?: 0L
             
             val isPlaylist = f.endsWith(".m3u", true) || f.endsWith(".m3u8", true)
-            
+            val safFile = if (useSdCard && safRoot != null) getOrCreateSafFile(safRoot, f) else null
+
             if (isPlaylist) {
                 val tempFile = File.createTempFile("playlist", ".m3u", context.cacheDir)
                 sftp.get(remotePath, tempFile.absolutePath)
@@ -282,9 +293,8 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
                     }
                 }
                 
-                if (useSdCard && safRoot != null) {
-                    val safFile = getOrCreateSafFile(safRoot, f)
-                    context.contentResolver.openOutputStream(safFile.uri)?.use { it.write(processed.toByteArray()) }
+                if (safFile != null) {
+                    context.contentResolver.openOutputStream(safFile.uri, "wt")?.use { it.write(processed.toByteArray()) }
                 } else {
                     val localPath = File(standardDir, f).absolutePath
                     val targetFile = File(localPath)
@@ -293,8 +303,7 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
                     targetFile.setLastModified(remoteTime * 1000L)
                 }
             } else {
-                if (useSdCard && safRoot != null) {
-                    val safFile = getOrCreateSafFile(safRoot, f)
+                if (safFile != null) {
                     // Note: For SAF we download straight to the file because DocumentFile renaming is complex
                     sftp.get(remotePath, createSafDestFile(context.contentResolver, safFile))
                 } else {
@@ -308,6 +317,13 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
                     tmpFile.renameTo(targetFile)
                     targetFile.setLastModified(remoteTime * 1000L)
                 }
+            }
+
+            // SAF can't set modification times (and setLastModified can fail on some storage), so the local
+            // copy may carry the download time. Align the Pi to it, or the next MERGE flags this file as a conflict.
+            val actualLocalTime = (safFile?.lastModified() ?: File(standardDir, f).lastModified()) / 1000L
+            if (actualLocalTime > 0L && kotlin.math.abs(actualLocalTime - remoteTime) > 2L) {
+                sftp.setattr(remotePath, FileAttributes.Builder().withAtimeMtime(actualLocalTime, actualLocalTime).build())
             }
             currentOp++
         }
