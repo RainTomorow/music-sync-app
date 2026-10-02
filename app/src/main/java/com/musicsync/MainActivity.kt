@@ -102,6 +102,12 @@ fun SyncScreen(activity: MainActivity, prefs: android.content.SharedPreferences)
         return
     }
 
+    val pendingDeletions by SyncState.pendingDeletions.collectAsState()
+    if (pendingDeletions != null) {
+        DeletionScreen(pendingDeletions!!)
+        return
+    }
+
     val logs by SyncState.logs.collectAsState()
     val progress by SyncState.progress.collectAsState()
     val isSyncing by SyncState.isSyncing.collectAsState()
@@ -167,15 +173,105 @@ fun SyncScreen(activity: MainActivity, prefs: android.content.SharedPreferences)
     }
 }
 
+fun formatSize(b: Long): String {
+    return if (b >= 1048576) String.format("%.2f MB", b / 1048576.0) else "${b / 1024} KB"
+}
+
+@Composable
+private fun DeletionRow(
+    item: PendingDeletion,
+    selected: androidx.compose.runtime.snapshots.SnapshotStateMap<PendingDeletion, Boolean>,
+    sdf: java.text.SimpleDateFormat
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable { selected[item] = selected[item] != true },
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Checkbox(checked = selected[item] == true, onCheckedChange = { selected[item] = it })
+        Column {
+            Text(item.file, fontSize = 14.sp)
+            Text("${formatSize(item.size)} · ${sdf.format(java.util.Date(item.time * 1000L))}", fontSize = 11.sp)
+        }
+    }
+}
+
+@Composable
+fun DeletionScreen(request: DeletionRequest) {
+    val selected = remember(request) {
+        mutableStateMapOf<PendingDeletion, Boolean>().apply { request.items.forEach { put(it, true) } }
+    }
+    val sdf = remember { java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()) }
+    val onPi = request.items.filter { it.onPi }
+    val onPhone = request.items.filter { !it.onPi }
+
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        Text("Confirm Deletions", style = MaterialTheme.typography.headlineMedium)
+        Text(
+            if (request.keptAreRestored) "Checked files will be deleted. Unchecked files will be copied back."
+            else "Checked files will be deleted. Unchecked files are left as they are."
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { request.items.forEach { selected[it] = true } },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Delete All")
+            }
+            OutlinedButton(
+                onClick = { request.items.forEach { selected[it] = false } },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Keep All")
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        androidx.compose.foundation.lazy.LazyColumn(modifier = Modifier.weight(1f)) {
+            if (onPi.isNotEmpty()) {
+                item {
+                    Column {
+                        Text("Deleted on phone → remove from Pi (${onPi.size})", style = MaterialTheme.typography.titleMedium)
+                        Text("Moved to Music/.trash on the Pi, so they can be recovered.", fontSize = 12.sp)
+                    }
+                }
+                items(onPi.size) { i -> DeletionRow(onPi[i], selected, sdf) }
+            }
+            if (onPhone.isNotEmpty()) {
+                item {
+                    Column(modifier = Modifier.padding(top = 12.dp)) {
+                        Text("Deleted on Pi → remove from phone (${onPhone.size})", style = MaterialTheme.typography.titleMedium)
+                        Text("Permanently deleted from the phone.", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                items(onPhone.size) { i -> DeletionRow(onPhone[i], selected, sdf) }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Button(
+            onClick = {
+                SyncState.approvedDeletions = selected.filterValues { it }.keys.toSet()
+                SyncState.pendingDeletions.value = null
+            },
+            modifier = Modifier.fillMaxWidth().height(50.dp)
+        ) {
+            val count = selected.count { it.value }
+            val kept = request.items.size - count
+            Text(if (count > 0) "Delete $count, keep $kept & continue" else "Keep all & continue")
+        }
+    }
+}
+
 @Composable
 fun ConflictScreen(conflicts: List<Conflict>) {
     val resolved = remember { mutableStateMapOf<String, Boolean>() }
     val sdf = remember { java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()) }
-    
-    fun formatSize(b: Long): String {
-        return if (b >= 1048576) String.format("%.2f MB", b / 1048576.0) else "${b / 1024} KB"
-    }
-    
+
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Text("Conflicts Found", style = MaterialTheme.typography.headlineMedium)
         Text("Select which version to keep for each file.")

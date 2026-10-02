@@ -1,0 +1,192 @@
+package com.musicsync
+
+import java.io.File
+
+// --- SYNC PLANNING ---
+// Pure decision logic (no network or storage access) so it can be unit tested.
+
+/** Relative path -> (mtime in seconds, size in bytes). */
+typealias FileStates = Map<String, Pair<Long, Long>>
+
+/** Both sides of a file right after the last successful sync. */
+data class ManifestEntry(val localTime: Long, val localSize: Long, val remoteTime: Long, val remoteSize: Long)
+
+data class Rename(val from: String, val to: String)
+
+class SyncPlan {
+    val toUpload = mutableListOf<String>()
+    val toDownload = mutableListOf<String>()
+    val conflicts = mutableListOf<Conflict>()
+    /** Deleted on the phone since the last sync: remove from the Pi. */
+    val deleteRemote = mutableListOf<String>()
+    /** Deleted on the Pi since the last sync: remove from the phone. */
+    val deleteLocal = mutableListOf<String>()
+    /** Moved/renamed on the phone: repeat the move on the Pi instead of re-uploading. */
+    val renameRemote = mutableListOf<Rename>()
+    /** Moved/renamed on the Pi: repeat the move on the phone instead of re-downloading. */
+    val renameLocal = mutableListOf<Rename>()
+}
+
+fun isPlaylist(path: String) = path.endsWith(".m3u", true) || path.endsWith(".m3u8", true)
+
+// Hidden files/folders (.trash, .nomedia, .thumbnails) and leftovers from interrupted transfers are never synced.
+fun isIgnoredName(name: String) = name.startsWith(".") || name.endsWith(".tmp", ignoreCase = true)
+
+// FAT32/exFAT round mtimes to 2s. Playlist sizes differ between sides because of path translation.
+fun differs(path: String, aTime: Long, aSize: Long, bTime: Long, bSize: Long): Boolean =
+    kotlin.math.abs(aTime - bTime) > 2L || (!isPlaylist(path) && aSize != bSize)
+
+/**
+ * PUSH: the phone wins. Uploads new/changed files and removes from the Pi what was deleted on the phone.
+ * PULL: the Pi wins. Downloads new/changed files and removes from the phone what was deleted on the Pi.
+ * MERGE: changes on either side are applied; only files changed on both sides are conflicts.
+ *
+ * Deletions are only ever inferred for files in [manifest] (seen on both sides at the last successful
+ * sync), so a missing manifest means nothing is deleted.
+ */
+fun planSync(
+    mode: SyncMode,
+    local: FileStates,
+    remote: FileStates,
+    manifest: Map<String, ManifestEntry>,
+    canRenameLocal: Boolean = true
+): SyncPlan {
+    val plan = SyncPlan()
+    val newLocal = mutableListOf<String>()
+    val newRemote = mutableListOf<String>()
+
+    for (f in local.keys + remote.keys + manifest.keys) {
+        val l = local[f]
+        val r = remote[f]
+        val m = manifest[f]
+        val localChanged = l != null && m != null && differs(f, l.first, l.second, m.localTime, m.localSize)
+        val remoteChanged = r != null && m != null && differs(f, r.first, r.second, m.remoteTime, m.remoteSize)
+
+        if (l != null && r != null) {
+            if (!differs(f, l.first, l.second, r.first, r.second)) continue
+            // Untouched on both sides since the last sync (e.g. an SD-card mtime that couldn't be set)
+            if (m != null && !localChanged && !remoteChanged) continue
+            when (mode) {
+                SyncMode.PUSH -> plan.toUpload.add(f)
+                SyncMode.PULL -> plan.toDownload.add(f)
+                SyncMode.MERGE -> when {
+                    m != null && localChanged && !remoteChanged -> plan.toUpload.add(f)
+                    m != null && remoteChanged && !localChanged -> plan.toDownload.add(f)
+                    else -> plan.conflicts.add(Conflict(f, l.first, r.first, l.second, r.second))
+                }
+            }
+        } else if (l != null) {
+            if (m == null) {
+                if (mode != SyncMode.PULL) { plan.toUpload.add(f); newLocal.add(f) }
+            } else {
+                // Was on both sides, now gone from the Pi: deleted there. Local edits since then are never discarded.
+                when (mode) {
+                    SyncMode.PUSH -> plan.toUpload.add(f)
+                    SyncMode.PULL -> if (!localChanged) plan.deleteLocal.add(f)
+                    SyncMode.MERGE -> if (localChanged) plan.toUpload.add(f) else plan.deleteLocal.add(f)
+                }
+            }
+        } else if (r != null) {
+            if (m == null) {
+                if (mode != SyncMode.PUSH) { plan.toDownload.add(f); newRemote.add(f) }
+            } else {
+                // Was on both sides, now gone from the phone: deleted here. Pi edits since then are never discarded.
+                when (mode) {
+                    SyncMode.PUSH -> if (!remoteChanged) plan.deleteRemote.add(f)
+                    SyncMode.PULL -> plan.toDownload.add(f)
+                    SyncMode.MERGE -> if (remoteChanged) plan.toDownload.add(f) else plan.deleteRemote.add(f)
+                }
+            }
+        }
+        // Gone from both sides: nothing to do, its manifest entry is simply dropped.
+    }
+
+    matchRenames(plan.deleteRemote, newLocal, plan.toUpload, plan.renameRemote, local) { d ->
+        manifest.getValue(d).let { Pair(it.localTime, it.localSize) }
+    }
+    if (canRenameLocal) {
+        matchRenames(plan.deleteLocal, newRemote, plan.toDownload, plan.renameLocal, remote) { d ->
+            manifest.getValue(d).let { Pair(it.remoteTime, it.remoteSize) }
+        }
+    }
+    return plan
+}
+
+/**
+ * A file that disappeared from one side plus a new file on that same side with the same size and mtime
+ * is a move/rename. Only unambiguous one-to-one matches count; everything else stays a delete + transfer.
+ */
+private fun matchRenames(
+    deleted: MutableList<String>,
+    added: List<String>,
+    transfers: MutableList<String>,
+    renames: MutableList<Rename>,
+    current: FileStates,
+    lastSeen: (String) -> Pair<Long, Long>
+) {
+    fun same(d: String, n: String): Boolean {
+        val (time, size) = lastSeen(d)
+        val (newTime, newSize) = current.getValue(n)
+        return size == newSize && kotlin.math.abs(time - newTime) <= 2L
+    }
+    val candidates = deleted.toList()
+    for (d in candidates) {
+        val n = added.singleOrNull { same(d, it) } ?: continue
+        if (candidates.count { same(it, n) } != 1) continue
+        renames.add(Rename(d, n))
+        deleted.remove(d)
+        transfers.remove(n)
+    }
+}
+
+/**
+ * What to remember for the next sync: every file present on both sides that is either in sync now,
+ * was transferred this run, or was already recorded and hasn't changed since. Unresolved conflicts are
+ * left out so they come up again instead of being silently accepted as the new baseline.
+ */
+fun buildManifest(
+    local: FileStates,
+    remote: FileStates,
+    previous: Map<String, ManifestEntry>,
+    transferred: Set<String>
+): Map<String, ManifestEntry> {
+    val result = mutableMapOf<String, ManifestEntry>()
+    for ((f, l) in local) {
+        val r = remote[f] ?: continue
+        val current = ManifestEntry(l.first, l.second, r.first, r.second)
+        val old = previous[f]
+        result[f] = when {
+            f in transferred || !differs(f, l.first, l.second, r.first, r.second) -> current
+            old != null && !differs(f, l.first, l.second, old.localTime, old.localSize) &&
+                !differs(f, r.first, r.second, old.remoteTime, old.remoteSize) -> old
+            else -> continue
+        }
+    }
+    return result
+}
+
+fun loadManifest(file: File): Map<String, ManifestEntry> {
+    if (!file.exists()) return emptyMap()
+    val result = mutableMapOf<String, ManifestEntry>()
+    file.forEachLine { line ->
+        val p = line.split('\t')
+        if (p.size != 5) return@forEachLine
+        val nums = p.drop(1).map { it.toLongOrNull() ?: return@forEachLine }
+        result[p[0]] = ManifestEntry(nums[0], nums[1], nums[2], nums[3])
+    }
+    return result
+}
+
+fun saveManifest(file: File, entries: Map<String, ManifestEntry>) {
+    val tmp = File(file.path + ".tmp")
+    tmp.bufferedWriter().use { w ->
+        for ((path, e) in entries) {
+            if ('\t' in path || '\n' in path) continue
+            w.write("$path\t${e.localTime}\t${e.localSize}\t${e.remoteTime}\t${e.remoteSize}\n")
+        }
+    }
+    if (!tmp.renameTo(file)) {
+        file.delete()
+        tmp.renameTo(file)
+    }
+}
