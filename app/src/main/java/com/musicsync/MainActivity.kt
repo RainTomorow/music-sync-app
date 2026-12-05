@@ -31,7 +31,6 @@ import net.schmizz.sshj.xfer.LocalSourceFile
 import net.schmizz.sshj.xfer.LocalFileFilter
 import net.schmizz.sshj.xfer.InMemoryDestFile
 import net.schmizz.sshj.xfer.InMemorySourceFile
-import net.schmizz.sshj.transport.verification.PromiscuousVerifier
 import net.schmizz.sshj.sftp.FileAttributes
 import java.io.File
 import java.io.InputStream
@@ -108,6 +107,13 @@ fun SyncScreen(activity: MainActivity, prefs: android.content.SharedPreferences)
         return
     }
 
+    var showSettings by remember { mutableStateOf(false) }
+    if (showSettings) {
+        SettingsScreen(onClose = { showSettings = false })
+        return
+    }
+    val piTrusted = remember(showSettings) { PiSettings.load(activity).trustedFingerprint(activity) != null }
+
     val logs by SyncState.logs.collectAsState()
     val progress by SyncState.progress.collectAsState()
     val isSyncing by SyncState.isSyncing.collectAsState()
@@ -119,6 +125,15 @@ fun SyncScreen(activity: MainActivity, prefs: android.content.SharedPreferences)
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
+        OutlinedButton(onClick = { showSettings = true }, enabled = !isSyncing, modifier = Modifier.fillMaxWidth()) {
+            Text("Pi Connection Settings")
+        }
+        if (!piTrusted) {
+            Text("Set up the Pi connection first: add the app's key on the Pi and confirm the Pi's fingerprint.",
+                color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 4.dp))
+        }
+        Spacer(modifier = Modifier.height(16.dp))
+
         Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(
                 checked = useSdCard,

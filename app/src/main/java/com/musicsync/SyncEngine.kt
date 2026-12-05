@@ -9,7 +9,6 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.sftp.SFTPClient
 import net.schmizz.sshj.xfer.InMemoryDestFile
 import net.schmizz.sshj.xfer.InMemorySourceFile
-import net.schmizz.sshj.transport.verification.PromiscuousVerifier
 import net.schmizz.sshj.sftp.FileAttributes
 import java.io.File
 import java.io.IOException
@@ -138,16 +137,11 @@ fun manifestFileFor(context: Context, useSdCard: Boolean, sdCardUri: Uri?): File
 }
 
 suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mode: SyncMode, onProgress: suspend (String, Float) -> Unit) {
-    onProgress("Connecting to raspberrypi.local...", 0f)
-    val ssh = SSHClient()
-    ssh.addHostKeyVerifier(PromiscuousVerifier())
-    // Fail instead of hanging the foreground service forever if the Pi is offline or stalls mid-transfer
-    ssh.connectTimeout = 10_000
-    ssh.timeout = 30_000
+    val settings = PiSettings.load(context)
+    onProgress("Connecting to ${settings.host}...", 0f)
+    val ssh = connectToPi(context, settings)
 
     try {
-        ssh.connect("raspberrypi.local")
-        ssh.authPassword("pi", "<password>")
         val sftp = ssh.newSFTPClient()
 
         onProgress("Scanning local and remote directories...", 0f)
