@@ -2,6 +2,9 @@ name: Build Android APK
 
 on: [push, workflow_dispatch]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -27,3 +30,23 @@ jobs:
         with:
           name: MusicSync-App
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      # One fixed download link that always has the newest build from main.
+      - name: Name the APK
+        if: github.ref == 'refs/heads/main'
+        run: cp app/build/outputs/apk/debug/app-debug.apk MusicSync.apk
+
+      - name: Move the "latest" tag
+        if: github.ref == 'refs/heads/main'
+        run: |
+          git tag -f latest
+          git push -f origin latest
+
+      - name: Publish "latest" release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest build
+          body: "Built from ${{ github.sha }}. Install MusicSync.apk on the phone, then follow the setup steps in the README."
+          files: MusicSync.apk

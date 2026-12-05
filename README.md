@@ -8,7 +8,7 @@ Companion projects: [music-sync](https://github.com/RainTomorow/music-sync) (Pi 
 
 ## Setup
 
-1. Install the APK from the latest build (Actions → Build Android APK → artifact `MusicSync-App`).
+1. Install `MusicSync.apk` from the [latest release](https://github.com/RainTomorow/music-sync-app/releases/tag/latest).
 2. Open **Pi Connection Settings** and enter the Pi's address, SSH port and user.
 3. The app creates its own SSH key on first start; nothing is stored as a password. Tap **Copy key** and add that
    line to `~/.ssh/authorized_keys` of the same user on the Pi.
