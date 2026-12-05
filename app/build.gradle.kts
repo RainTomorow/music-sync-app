@@ -11,8 +11,29 @@ android {
         applicationId = "com.musicsync"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
+        // CI numbers each build so every release installs over the previous one
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
         versionName = "1.0"
+    }
+    // Release builds are signed with the permanent key from CI secrets, so updates install over the
+    // existing app and keep its SSH key and settings. Without the secrets the release build stays unsigned.
+    val keystorePath: String? = System.getenv("SIGNING_KEYSTORE")
+    signingConfigs {
+        if (keystorePath != null) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storeType = "pkcs12"
+                storePassword = System.getenv("SIGNING_STORE_PASSWORD")
+                keyAlias = System.getenv("SIGNING_KEY_ALIAS")
+                keyPassword = System.getenv("SIGNING_STORE_PASSWORD")
+            }
+        }
+    }
+    buildTypes {
+        getByName("release") {
+            isMinifyEnabled = false
+            if (keystorePath != null) signingConfig = signingConfigs.getByName("release")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_1_8
