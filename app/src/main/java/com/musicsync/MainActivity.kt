@@ -178,6 +178,18 @@ fun SyncScreen(activity: MainActivity, prefs: android.content.SharedPreferences)
         Button(onClick = { doSync(SyncMode.MERGE) }, modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp).height(50.dp), enabled = !isSyncing) {
             Text("MERGE (Two-Way Sync)")
         }
+        var autoMergeNewer by remember { mutableStateOf(prefs.getBoolean(PREF_AUTO_MERGE_NEWER, false)) }
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Checkbox(
+                checked = autoMergeNewer,
+                enabled = !isSyncing,
+                onCheckedChange = { checked ->
+                    autoMergeNewer = checked
+                    prefs.edit().putBoolean(PREF_AUTO_MERGE_NEWER, checked).apply()
+                }
+            )
+            Text("Auto-merge newer files (don't ask when one copy is newer)")
+        }
         
         Spacer(modifier = Modifier.height(20.dp))
         if (isSyncing && progress > 0f && progress < 1f) {
@@ -249,7 +261,7 @@ fun DeletionScreen(request: DeletionRequest) {
             if (onPi.isNotEmpty()) {
                 item {
                     Column {
-                        Text("Deleted on phone → remove from Pi (${onPi.size})", style = MaterialTheme.typography.titleMedium)
+                        Text("Not on the phone → remove from Pi (${onPi.size})", style = MaterialTheme.typography.titleMedium)
                         Text("Moved to Music/.trash on the Pi, so they can be recovered.", fontSize = 12.sp)
                     }
                 }
@@ -258,7 +270,7 @@ fun DeletionScreen(request: DeletionRequest) {
             if (onPhone.isNotEmpty()) {
                 item {
                     Column(modifier = Modifier.padding(top = 12.dp)) {
-                        Text("Deleted on Pi → remove from phone (${onPhone.size})", style = MaterialTheme.typography.titleMedium)
+                        Text("Not on the Pi → remove from phone (${onPhone.size})", style = MaterialTheme.typography.titleMedium)
                         Text("Permanently deleted from the phone.", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
                     }
                 }

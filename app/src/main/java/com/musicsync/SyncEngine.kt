@@ -20,6 +20,8 @@ import java.util.concurrent.TimeUnit
 // --- CORE SYNC ENGINE ---
 
 const val REMOTE_ROOT = "Music"
+/** Merge: let the newer copy win instead of asking. */
+const val PREF_AUTO_MERGE_NEWER = "autoMergeNewer"
 // Files deleted from the Pi by a sync are moved here, not erased. The web app already ignores this folder.
 const val REMOTE_TRASH = "Music/.trash"
 
@@ -248,9 +250,20 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
             throw IOException("The Pi's Music folder looks empty, but ${manifest.size} files were synced before. " +
                 "Stopped so nothing gets deleted on the phone.")
         }
+        // Push/Pull make the other side an exact copy, so an empty source would wipe it.
+        if (mode == SyncMode.PUSH && localMap.isEmpty() && remoteMap.isNotEmpty()) {
+            throw IOException("The phone's music folder is empty, so Push would remove everything from the Pi. " +
+                "Stopped. Check the storage permission / SD card.")
+        }
+        if (mode == SyncMode.PULL && remoteMap.isEmpty() && localMap.isNotEmpty()) {
+            throw IOException("The Pi's Music folder is empty, so Pull would remove everything from the phone. Stopped.")
+        }
 
         // SAF has no reliable move, so Pi-side renames fall back to download + delete on the SD card.
-        val plan = planSync(mode, localMap, remoteMap, manifest, canRenameLocal = safRoot == null)
+        val autoMergeNewer = context.getSharedPreferences("MusicSyncPrefs", Context.MODE_PRIVATE)
+            .getBoolean(PREF_AUTO_MERGE_NEWER, false)
+        val plan = planSync(mode, localMap, remoteMap, manifest, canRenameLocal = safRoot == null,
+            autoMergeNewer = autoMergeNewer)
         val knownPaths = localMap.keys + remoteMap.keys
 
         if (plan.conflicts.isNotEmpty()) {
