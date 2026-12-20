@@ -42,7 +42,8 @@ fun differs(path: String, aTime: Long, aSize: Long, bTime: Long, bSize: Long): B
  *       the Pi's trash), so the Pi ends up an exact copy.
  * PULL: the same in the other direction: every Pi file is downloaded and the phone ends up an exact copy.
  * MERGE: two-way. A file on only one side is copied to the other, unless it was on both sides at the last
- *        sync (then it was deleted on the other side, and the user chooses: delete it here too, or restore it).
+ *        sync (then it was deleted on the other side, and the user chooses: delete it here too, or restore it;
+ *        with [autoMergeNewer], a copy edited since the last sync is restored without asking).
  *        A file that differs between the sides is a conflict the user resolves, or, with
  *        [autoMergeNewer], the newer copy wins; copies with the same time but different content still ask.
  *
@@ -97,17 +98,19 @@ fun planSync(
                 l != null -> if (m == null) {
                     plan.toUpload.add(f); newLocal.add(f)
                 } else {
-                    // Was on both sides, now gone from the Pi: deleted there. Local edits since then are kept.
+                    // Was on both sides, now gone from the Pi: deleted there. The user chooses delete or restore,
+                    // except that with autoMergeNewer a phone copy edited since the last sync is restored.
                     val localChanged = differs(f, l.first, l.second, m.localTime, m.localSize)
-                    if (localChanged) plan.toUpload.add(f) else plan.deleteLocal.add(f)
+                    if (autoMergeNewer && localChanged) plan.toUpload.add(f) else plan.deleteLocal.add(f)
                 }
 
                 r != null -> if (m == null) {
                     plan.toDownload.add(f); newRemote.add(f)
                 } else {
-                    // Was on both sides, now gone from the phone: deleted here. Pi edits since then are kept.
+                    // Was on both sides, now gone from the phone: deleted here. The user chooses delete or restore,
+                    // except that with autoMergeNewer a Pi copy edited since the last sync is restored.
                     val remoteChanged = differs(f, r.first, r.second, m.remoteTime, m.remoteSize)
-                    if (remoteChanged) plan.toDownload.add(f) else plan.deleteRemote.add(f)
+                    if (autoMergeNewer && remoteChanged) plan.toDownload.add(f) else plan.deleteRemote.add(f)
                 }
             }
         }

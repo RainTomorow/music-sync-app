@@ -46,16 +46,23 @@ class SyncPlannerTest {
     }
 
     @Test
-    fun deletionNeverDiscardsEditsMadeOnTheOtherSide() {
+    fun deletedHereEditedThereAsksUnlessAutoMergeNewer() {
         val manifest = synced("a.flac" to (t to 10L))
-        // Deleted on the phone, but retagged on the Pi since the last sync: bring it back instead.
-        val plan = planSync(SyncMode.MERGE, emptyMap(), mapOf("a.flac" to (t + 100 to 12L)), manifest)
-        assertEquals(listOf("a.flac"), plan.toDownload)
-        assertTrue(plan.deleteRemote.isEmpty())
-        // Deleted on the Pi, but edited on the phone since the last sync.
-        val plan2 = planSync(SyncMode.MERGE, mapOf("a.flac" to (t + 100 to 12L)), emptyMap(), manifest)
-        assertEquals(listOf("a.flac"), plan2.toUpload)
-        assertTrue(plan2.deleteLocal.isEmpty())
+        val retaggedOnPi = mapOf("a.flac" to (t + 100 to 12L))
+        // Deleted on the phone, retagged on the Pi since the last sync: asked (delete vs restore) ...
+        val ask = planSync(SyncMode.MERGE, emptyMap(), retaggedOnPi, manifest)
+        assertEquals(listOf("a.flac"), ask.deleteRemote)
+        assertTrue(ask.toDownload.isEmpty())
+        // ... or, with auto-merge newer, the edited copy is brought back without asking.
+        val auto = planSync(SyncMode.MERGE, emptyMap(), retaggedOnPi, manifest, autoMergeNewer = true)
+        assertEquals(listOf("a.flac"), auto.toDownload)
+        assertTrue(auto.deleteRemote.isEmpty())
+        // Same the other way: deleted on the Pi, edited on the phone.
+        val editedOnPhone = mapOf("a.flac" to (t + 100 to 12L))
+        assertEquals(listOf("a.flac"), planSync(SyncMode.MERGE, editedOnPhone, emptyMap(), manifest).deleteLocal)
+        val auto2 = planSync(SyncMode.MERGE, editedOnPhone, emptyMap(), manifest, autoMergeNewer = true)
+        assertEquals(listOf("a.flac"), auto2.toUpload)
+        assertTrue(auto2.deleteLocal.isEmpty())
     }
 
     @Test
