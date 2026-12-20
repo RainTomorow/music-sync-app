@@ -37,91 +37,77 @@ fun differs(path: String, aTime: Long, aSize: Long, bTime: Long, bSize: Long): B
     kotlin.math.abs(aTime - bTime) > 2L || (!isPlaylist(path) && aSize != bSize)
 
 /**
- * PUSH: a full rewrite of the Pi from the phone. Every file that differs is uploaded and every file that
- *       exists only on the Pi is removed from it (moved to the Pi's trash), so the Pi ends up an exact copy.
- * PULL: the same in the other direction: the phone ends up an exact copy of the Pi.
- * MERGE: two-way. A file on only one side is copied to the other, unless it was on both sides at the last
- *        sync (then it was deleted on the other side, and that deletion is offered for confirmation).
- *        A file that differs between the sides is a conflict the user resolves, or, with
- *        [autoMergeNewer], the newer copy wins; copies with the same time but different content still ask.
+ * PUSH: the phone wins. Uploads new/changed files and removes from the Pi what was deleted on the phone.
+ * PULL: the Pi wins. Downloads new/changed files and removes from the phone what was deleted on the Pi.
+ * MERGE: changes on either side are applied; only files changed on both sides are conflicts.
  *
- * In MERGE, deletions are only ever inferred for files in [manifest] (seen on both sides at the last
- * successful sync), so a missing manifest means nothing is deleted.
+ * Deletions are only ever inferred for files in [manifest] (seen on both sides at the last successful
+ * sync), so a missing manifest means nothing is deleted.
  */
 fun planSync(
     mode: SyncMode,
     local: FileStates,
     remote: FileStates,
     manifest: Map<String, ManifestEntry>,
-    canRenameLocal: Boolean = true,
-    autoMergeNewer: Boolean = false
+    canRenameLocal: Boolean = true
 ): SyncPlan {
     val plan = SyncPlan()
     val newLocal = mutableListOf<String>()
     val newRemote = mutableListOf<String>()
 
-    for (f in local.keys + remote.keys) {
+    for (f in local.keys + remote.keys + manifest.keys) {
         val l = local[f]
         val r = remote[f]
         val m = manifest[f]
-        // In sync at the last sync and untouched on both sides since: the content is the same even if the
-        // times don't match (e.g. an SD-card copy whose mtime couldn't be set). Not a change, not a conflict.
-        if (l != null && r != null && m != null &&
-            !differs(f, l.first, l.second, m.localTime, m.localSize) &&
-            !differs(f, r.first, r.second, m.remoteTime, m.remoteSize)
-        ) continue
+        val localChanged = l != null && m != null && differs(f, l.first, l.second, m.localTime, m.localSize)
+        val remoteChanged = r != null && m != null && differs(f, r.first, r.second, m.remoteTime, m.remoteSize)
 
-        when (mode) {
-            SyncMode.PUSH -> when {
-                l != null && r != null -> if (differs(f, l.first, l.second, r.first, r.second)) plan.toUpload.add(f)
-                l != null -> { plan.toUpload.add(f); newLocal.add(f) }
-                else -> plan.deleteRemote.add(f)
-            }
-
-            SyncMode.PULL -> when {
-                l != null && r != null -> if (differs(f, l.first, l.second, r.first, r.second)) plan.toDownload.add(f)
-                r != null -> { plan.toDownload.add(f); newRemote.add(f) }
-                else -> plan.deleteLocal.add(f)
-            }
-
-            SyncMode.MERGE -> when {
-                l != null && r != null -> {
-                    if (!differs(f, l.first, l.second, r.first, r.second)) continue
-                    val timeGap = l.first - r.first
-                    when {
-                        autoMergeNewer && timeGap > 2L -> plan.toUpload.add(f)
-                        autoMergeNewer && timeGap < -2L -> plan.toDownload.add(f)
-                        else -> plan.conflicts.add(Conflict(f, l.first, r.first, l.second, r.second))
-                    }
+        if (l != null && r != null) {
+            if (!differs(f, l.first, l.second, r.first, r.second)) continue
+            // Untouched on both sides since the last sync (e.g. an SD-card mtime that couldn't be set)
+            if (m != null && !localChanged && !remoteChanged) continue
+            when (mode) {
+                SyncMode.PUSH -> plan.toUpload.add(f)
+                SyncMode.PULL -> plan.toDownload.add(f)
+                SyncMode.MERGE -> when {
+                    m != null && localChanged && !remoteChanged -> plan.toUpload.add(f)
+                    m != null && remoteChanged && !localChanged -> plan.toDownload.add(f)
+                    else -> plan.conflicts.add(Conflict(f, l.first, r.first, l.second, r.second))
                 }
-
-                l != null -> if (m == null) {
-                    plan.toUpload.add(f); newLocal.add(f)
-                } else {
-                    // Was on both sides, now gone from the Pi: deleted there. Local edits since then are kept.
-                    val localChanged = differs(f, l.first, l.second, m.localTime, m.localSize)
-                    if (localChanged) plan.toUpload.add(f) else plan.deleteLocal.add(f)
+            }
+        } else if (l != null) {
+            if (m == null) {
+                if (mode != SyncMode.PULL) { plan.toUpload.add(f); newLocal.add(f) }
+            } else {
+                // Was on both sides, now gone from the Pi: deleted there. Local edits since then are never discarded.
+                when (mode) {
+                    SyncMode.PUSH -> plan.toUpload.add(f)
+                    SyncMode.PULL -> if (!localChanged) plan.deleteLocal.add(f)
+                    SyncMode.MERGE -> if (localChanged) plan.toUpload.add(f) else plan.deleteLocal.add(f)
                 }
-
-                r != null -> if (m == null) {
-                    plan.toDownload.add(f); newRemote.add(f)
-                } else {
-                    // Was on both sides, now gone from the phone: deleted here. Pi edits since then are kept.
-                    val remoteChanged = differs(f, r.first, r.second, m.remoteTime, m.remoteSize)
-                    if (remoteChanged) plan.toDownload.add(f) else plan.deleteRemote.add(f)
+            }
+        } else if (r != null) {
+            if (m == null) {
+                if (mode != SyncMode.PUSH) { plan.toDownload.add(f); newRemote.add(f) }
+            } else {
+                // Was on both sides, now gone from the phone: deleted here. Pi edits since then are never discarded.
+                when (mode) {
+                    SyncMode.PUSH -> if (!remoteChanged) plan.deleteRemote.add(f)
+                    SyncMode.PULL -> plan.toDownload.add(f)
+                    SyncMode.MERGE -> if (remoteChanged) plan.toDownload.add(f) else plan.deleteRemote.add(f)
                 }
             }
         }
+        // Gone from both sides: nothing to do, its manifest entry is simply dropped.
     }
 
-    // A file about to be removed from one side plus a new file on that side with the same size and mtime
-    // is a move: repeat the move instead of transferring the file again.
-    // What the file being removed looked like on the side the new file appeared on.
-    val goneFromPhone = { d: String -> manifest[d]?.let { Pair(it.localTime, it.localSize) } ?: remote.getValue(d) }
-    val goneFromPi = { d: String -> manifest[d]?.let { Pair(it.remoteTime, it.remoteSize) } ?: local.getValue(d) }
-    matchRenames(plan.deleteRemote, newLocal, plan.toUpload, plan.renameRemote, local, goneFromPhone)
+    matchRenames(plan.deleteRemote, newLocal, plan.toUpload, plan.renameRemote, local) { d ->
+        manifest.getValue(d).let { Pair(it.localTime, it.localSize) }
+    }
     if (canRenameLocal) {
-        matchRenames(plan.deleteLocal, newRemote, plan.toDownload, plan.renameLocal, remote, goneFromPi)
+        matchRenames(plan.deleteLocal, newRemote, plan.toDownload, plan.renameLocal, remote) { d ->
+            manifest.getValue(d).let { Pair(it.remoteTime, it.remoteSize) }
+        }
     }
     return plan
 }
