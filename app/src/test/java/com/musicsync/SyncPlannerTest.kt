@@ -59,14 +59,54 @@ class SyncPlannerTest {
     }
 
     @Test
-    fun oneSidedEditIsNotAConflict() {
+    fun mergeAsksAboutEveryDifferenceUnlessAutoMergeNewer() {
         val manifest = synced("list.m3u" to (t to 100L), "a.flac" to (t to 10L))
         val local = mapOf("list.m3u" to (t + 60 to 120L), "a.flac" to (t to 10L))
         val remote = mapOf("list.m3u" to (t to 100L), "a.flac" to (t + 60 to 11L))
-        val plan = planSync(SyncMode.MERGE, local, remote, manifest)
-        assertEquals(listOf("list.m3u"), plan.toUpload)
-        assertEquals(listOf("a.flac"), plan.toDownload)
-        assertTrue(plan.conflicts.isEmpty())
+        val ask = planSync(SyncMode.MERGE, local, remote, manifest)
+        assertEquals(setOf("list.m3u", "a.flac"), ask.conflicts.map { it.file }.toSet())
+        assertTrue(ask.toUpload.isEmpty() && ask.toDownload.isEmpty())
+
+        val auto = planSync(SyncMode.MERGE, local, remote, manifest, autoMergeNewer = true)
+        assertEquals(listOf("list.m3u"), auto.toUpload)
+        assertEquals(listOf("a.flac"), auto.toDownload)
+        assertTrue(auto.conflicts.isEmpty())
+    }
+
+    @Test
+    fun autoMergeNewerStillAsksWhenTimesAreEqual() {
+        val plan = planSync(SyncMode.MERGE, mapOf("a.flac" to (t to 10L)), mapOf("a.flac" to (t + 1 to 12L)),
+            emptyMap(), autoMergeNewer = true)
+        assertEquals(listOf("a.flac"), plan.conflicts.map { it.file })
+    }
+
+    @Test
+    fun pushMakesThePiAnExactCopy() {
+        // No manifest at all: Pi-only files are still removed, differing files are overwritten even if the
+        // Pi's copy is newer, identical files are left alone.
+        val local = mapOf("a.flac" to (t to 10L), "same.flac" to (t to 5L), "new.flac" to (t to 7L))
+        val remote = mapOf("a.flac" to (t + 500 to 11L), "same.flac" to (t to 5L), "piOnly.flac" to (t to 9L))
+        val plan = planSync(SyncMode.PUSH, local, remote, emptyMap())
+        assertEquals(setOf("a.flac", "new.flac"), plan.toUpload.toSet())
+        assertEquals(listOf("piOnly.flac"), plan.deleteRemote)
+        assertTrue(plan.toDownload.isEmpty() && plan.deleteLocal.isEmpty() && plan.conflicts.isEmpty())
+    }
+
+    @Test
+    fun pullMakesThePhoneAnExactCopy() {
+        val local = mapOf("a.flac" to (t + 500 to 11L), "phoneOnly.flac" to (t to 9L))
+        val remote = mapOf("a.flac" to (t to 10L), "new.flac" to (t to 7L))
+        val plan = planSync(SyncMode.PULL, local, remote, emptyMap())
+        assertEquals(setOf("a.flac", "new.flac"), plan.toDownload.toSet())
+        assertEquals(listOf("phoneOnly.flac"), plan.deleteLocal)
+        assertTrue(plan.toUpload.isEmpty() && plan.deleteRemote.isEmpty())
+    }
+
+    @Test
+    fun pushRepeatsAMoveWithoutAManifest() {
+        val plan = planSync(SyncMode.PUSH, mapOf("New/a.flac" to (t to 10L)), mapOf("Old/a.flac" to (t to 10L)), emptyMap())
+        assertEquals(listOf(Rename("Old/a.flac", "New/a.flac")), plan.renameRemote)
+        assertTrue(plan.toUpload.isEmpty() && plan.deleteRemote.isEmpty())
     }
 
     @Test
