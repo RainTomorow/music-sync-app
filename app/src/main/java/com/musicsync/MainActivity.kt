@@ -208,8 +208,26 @@ fun formatSize(b: Long): String {
 private fun DeletionRow(
     item: PendingDeletion,
     selected: androidx.compose.runtime.snapshots.SnapshotStateMap<PendingDeletion, Boolean>,
-    sdf: java.text.SimpleDateFormat
+    sdf: java.text.SimpleDateFormat,
+    askEach: Boolean
 ) {
+    if (askEach) {
+        // MERGE: the file is gone from one side. Delete it from the other side too, or copy it back.
+        Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+            Text(item.file, fontSize = 14.sp)
+            Text("${formatSize(item.size)} · ${sdf.format(java.util.Date(item.time * 1000L))}", fontSize = 11.sp)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                RadioButton(selected = selected[item] == true, onClick = { selected[item] = true })
+                Text(if (item.onPi) "Delete from Pi" else "Delete from phone", fontSize = 13.sp,
+                    modifier = Modifier.clickable { selected[item] = true })
+                Spacer(modifier = Modifier.width(12.dp))
+                RadioButton(selected = selected[item] == false, onClick = { selected[item] = false })
+                Text(if (item.onPi) "Restore to phone" else "Restore to Pi", fontSize = 13.sp,
+                    modifier = Modifier.clickable { selected[item] = false })
+            }
+        }
+        return
+    }
     Row(
         modifier = Modifier.fillMaxWidth().clickable { selected[item] = selected[item] != true },
         verticalAlignment = Alignment.CenterVertically
@@ -224,17 +242,19 @@ private fun DeletionRow(
 
 @Composable
 fun DeletionScreen(request: DeletionRequest) {
+    // MERGE asks about each file with nothing pre-selected; PUSH/PULL pre-select every removal.
+    val askEach = request.keptAreRestored
     val selected = remember(request) {
-        mutableStateMapOf<PendingDeletion, Boolean>().apply { request.items.forEach { put(it, true) } }
+        mutableStateMapOf<PendingDeletion, Boolean>().apply { if (!askEach) request.items.forEach { put(it, true) } }
     }
     val sdf = remember { java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()) }
     val onPi = request.items.filter { it.onPi }
     val onPhone = request.items.filter { !it.onPi }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Text("Confirm Deletions", style = MaterialTheme.typography.headlineMedium)
+        Text(if (askEach) "Deleted on One Side" else "Confirm Deletions", style = MaterialTheme.typography.headlineMedium)
         Text(
-            if (request.keptAreRestored) "Checked files will be deleted. Unchecked files will be copied back."
+            if (askEach) "These files were deleted on one side since the last sync. Choose for each: delete it on the other side too, or restore it."
             else "Checked files will be deleted. Unchecked files are left as they are."
         )
 
@@ -251,7 +271,7 @@ fun DeletionScreen(request: DeletionRequest) {
                 onClick = { request.items.forEach { selected[it] = false } },
                 modifier = Modifier.weight(1f)
             ) {
-                Text("Keep All")
+                Text(if (askEach) "Restore All" else "Keep All")
             }
         }
 
@@ -261,35 +281,44 @@ fun DeletionScreen(request: DeletionRequest) {
             if (onPi.isNotEmpty()) {
                 item {
                     Column {
-                        Text("Not on the phone → remove from Pi (${onPi.size})", style = MaterialTheme.typography.titleMedium)
-                        Text("Moved to Music/.trash on the Pi, so they can be recovered.", fontSize = 12.sp)
+                        Text(if (askEach) "Deleted on the phone (${onPi.size})" else "Not on the phone → remove from Pi (${onPi.size})",
+                            style = MaterialTheme.typography.titleMedium)
+                        Text("Deleting moves them to Music/.trash on the Pi, so they can be recovered.", fontSize = 12.sp)
                     }
                 }
-                items(onPi.size) { i -> DeletionRow(onPi[i], selected, sdf) }
+                items(onPi.size) { i -> DeletionRow(onPi[i], selected, sdf, askEach) }
             }
             if (onPhone.isNotEmpty()) {
                 item {
                     Column(modifier = Modifier.padding(top = 12.dp)) {
-                        Text("Not on the Pi → remove from phone (${onPhone.size})", style = MaterialTheme.typography.titleMedium)
-                        Text("Permanently deleted from the phone.", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                        Text(if (askEach) "Deleted on the Pi (${onPhone.size})" else "Not on the Pi → remove from phone (${onPhone.size})",
+                            style = MaterialTheme.typography.titleMedium)
+                        Text("Deleting removes them from the phone permanently.", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
                     }
                 }
-                items(onPhone.size) { i -> DeletionRow(onPhone[i], selected, sdf) }
+                items(onPhone.size) { i -> DeletionRow(onPhone[i], selected, sdf, askEach) }
             }
         }
 
         Spacer(modifier = Modifier.height(12.dp))
 
+        val unanswered = if (askEach) request.items.count { it !in selected } else 0
         Button(
             onClick = {
                 SyncState.approvedDeletions = selected.filterValues { it }.keys.toSet()
                 SyncState.pendingDeletions.value = null
             },
+            enabled = unanswered == 0,
             modifier = Modifier.fillMaxWidth().height(50.dp)
         ) {
             val count = selected.count { it.value }
             val kept = request.items.size - count
-            Text(if (count > 0) "Delete $count, keep $kept & continue" else "Keep all & continue")
+            val keptWord = if (askEach) "restore" else "keep"
+            Text(when {
+                unanswered > 0 -> "Choose for $unanswered more file(s)"
+                count > 0 -> "Delete $count, $keptWord $kept & continue"
+                else -> "${keptWord.replaceFirstChar { it.uppercase() }} all & continue"
+            })
         }
     }
 }

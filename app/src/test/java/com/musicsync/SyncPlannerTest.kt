@@ -82,31 +82,39 @@ class SyncPlannerTest {
 
     @Test
     fun pushMakesThePiAnExactCopy() {
-        // No manifest at all: Pi-only files are still removed, differing files are overwritten even if the
-        // Pi's copy is newer, identical files are left alone.
+        // A full overwrite: every phone file is uploaded (newer Pi copies and identical ones too) and
+        // Pi-only files are removed, even with no manifest at all.
         val local = mapOf("a.flac" to (t to 10L), "same.flac" to (t to 5L), "new.flac" to (t to 7L))
         val remote = mapOf("a.flac" to (t + 500 to 11L), "same.flac" to (t to 5L), "piOnly.flac" to (t to 9L))
         val plan = planSync(SyncMode.PUSH, local, remote, emptyMap())
-        assertEquals(setOf("a.flac", "new.flac"), plan.toUpload.toSet())
+        assertEquals(setOf("a.flac", "same.flac", "new.flac"), plan.toUpload.toSet())
         assertEquals(listOf("piOnly.flac"), plan.deleteRemote)
         assertTrue(plan.toDownload.isEmpty() && plan.deleteLocal.isEmpty() && plan.conflicts.isEmpty())
     }
 
     @Test
     fun pullMakesThePhoneAnExactCopy() {
-        val local = mapOf("a.flac" to (t + 500 to 11L), "phoneOnly.flac" to (t to 9L))
-        val remote = mapOf("a.flac" to (t to 10L), "new.flac" to (t to 7L))
+        val local = mapOf("a.flac" to (t + 500 to 11L), "same.flac" to (t to 5L), "phoneOnly.flac" to (t to 9L))
+        val remote = mapOf("a.flac" to (t to 10L), "same.flac" to (t to 5L), "new.flac" to (t to 7L))
         val plan = planSync(SyncMode.PULL, local, remote, emptyMap())
-        assertEquals(setOf("a.flac", "new.flac"), plan.toDownload.toSet())
+        assertEquals(setOf("a.flac", "same.flac", "new.flac"), plan.toDownload.toSet())
         assertEquals(listOf("phoneOnly.flac"), plan.deleteLocal)
         assertTrue(plan.toUpload.isEmpty() && plan.deleteRemote.isEmpty())
     }
 
     @Test
-    fun pushRepeatsAMoveWithoutAManifest() {
-        val plan = planSync(SyncMode.PUSH, mapOf("New/a.flac" to (t to 10L)), mapOf("Old/a.flac" to (t to 10L)), emptyMap())
-        assertEquals(listOf(Rename("Old/a.flac", "New/a.flac")), plan.renameRemote)
-        assertTrue(plan.toUpload.isEmpty() && plan.deleteRemote.isEmpty())
+    fun pushOverwritesFilesRecordedAsInSyncAndMovedFiles() {
+        val manifest = synced("a.flac" to (t to 10L), "Old/b.flac" to (t to 20L))
+        val local = mapOf("a.flac" to (t to 10L), "New/b.flac" to (t to 20L))
+        val remote = mapOf("a.flac" to (t to 10L), "Old/b.flac" to (t to 20L))
+        val push = planSync(SyncMode.PUSH, local, remote, manifest)
+        assertEquals(setOf("a.flac", "New/b.flac"), push.toUpload.toSet())
+        assertEquals(listOf("Old/b.flac"), push.deleteRemote)
+        assertTrue(push.renameRemote.isEmpty())
+        val pull = planSync(SyncMode.PULL, local, remote, manifest)
+        assertEquals(setOf("a.flac", "Old/b.flac"), pull.toDownload.toSet())
+        assertEquals(listOf("New/b.flac"), pull.deleteLocal)
+        assertTrue(pull.renameLocal.isEmpty())
     }
 
     @Test

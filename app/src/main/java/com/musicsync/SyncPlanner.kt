@@ -37,11 +37,12 @@ fun differs(path: String, aTime: Long, aSize: Long, bTime: Long, bSize: Long): B
     kotlin.math.abs(aTime - bTime) > 2L || (!isPlaylist(path) && aSize != bSize)
 
 /**
- * PUSH: a full rewrite of the Pi from the phone. Every file that differs is uploaded and every file that
- *       exists only on the Pi is removed from it (moved to the Pi's trash), so the Pi ends up an exact copy.
- * PULL: the same in the other direction: the phone ends up an exact copy of the Pi.
+ * PUSH: a full overwrite of the Pi from the phone. Every phone file is uploaded, even one the Pi already
+ *       has an identical copy of, and every file that exists only on the Pi is removed from it (moved to
+ *       the Pi's trash), so the Pi ends up an exact copy.
+ * PULL: the same in the other direction: every Pi file is downloaded and the phone ends up an exact copy.
  * MERGE: two-way. A file on only one side is copied to the other, unless it was on both sides at the last
- *        sync (then it was deleted on the other side, and that deletion is offered for confirmation).
+ *        sync (then it was deleted on the other side, and the user chooses: delete it here too, or restore it).
  *        A file that differs between the sides is a conflict the user resolves, or, with
  *        [autoMergeNewer], the newer copy wins; copies with the same time but different content still ask.
  *
@@ -64,23 +65,21 @@ fun planSync(
         val l = local[f]
         val r = remote[f]
         val m = manifest[f]
-        // In sync at the last sync and untouched on both sides since: the content is the same even if the
-        // times don't match (e.g. an SD-card copy whose mtime couldn't be set). Not a change, not a conflict.
-        if (l != null && r != null && m != null &&
+        // MERGE only: in sync at the last sync and untouched on both sides since. The content is the same even if
+        // the times don't match (e.g. an SD-card copy whose mtime couldn't be set). Not a change, not a conflict.
+        if (mode == SyncMode.MERGE && l != null && r != null && m != null &&
             !differs(f, l.first, l.second, m.localTime, m.localSize) &&
             !differs(f, r.first, r.second, m.remoteTime, m.remoteSize)
         ) continue
 
         when (mode) {
             SyncMode.PUSH -> when {
-                l != null && r != null -> if (differs(f, l.first, l.second, r.first, r.second)) plan.toUpload.add(f)
-                l != null -> { plan.toUpload.add(f); newLocal.add(f) }
+                l != null -> plan.toUpload.add(f)
                 else -> plan.deleteRemote.add(f)
             }
 
             SyncMode.PULL -> when {
-                l != null && r != null -> if (differs(f, l.first, l.second, r.first, r.second)) plan.toDownload.add(f)
-                r != null -> { plan.toDownload.add(f); newRemote.add(f) }
+                r != null -> plan.toDownload.add(f)
                 else -> plan.deleteLocal.add(f)
             }
 
@@ -114,8 +113,9 @@ fun planSync(
         }
     }
 
-    // A file about to be removed from one side plus a new file on that side with the same size and mtime
-    // is a move: repeat the move instead of transferring the file again.
+    // MERGE: a file about to be removed from one side plus a new file on that side with the same size and
+    // mtime is a move: repeat the move instead of transferring the file again. PUSH/PULL transfer everything,
+    // so newLocal/newRemote stay empty there and nothing is matched.
     // What the file being removed looked like on the side the new file appeared on.
     val goneFromPhone = { d: String -> manifest[d]?.let { Pair(it.localTime, it.localSize) } ?: remote.getValue(d) }
     val goneFromPi = { d: String -> manifest[d]?.let { Pair(it.remoteTime, it.remoteSize) } ?: local.getValue(d) }
