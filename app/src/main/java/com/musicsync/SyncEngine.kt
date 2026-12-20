@@ -13,6 +13,9 @@ import net.schmizz.sshj.sftp.FileAttributes
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.TimeUnit
 
 // --- CORE SYNC ENGINE ---
 
@@ -130,6 +133,70 @@ fun createSafDestFile(contentResolver: ContentResolver, docFile: DocumentFile): 
     }
 }
 
+// --- INTERRUPTED-TRANSFER SAFETY ---
+// Every transfer is written to "<name>.tmp" first, checked against the expected size, and only then
+// swapped in under the real name. So a killed app or dropped connection leaves at most a stray .tmp
+// (never synced, see isIgnoredName), never a half-written song under its real name.
+
+/** Leftovers from interrupted transfers this old are removed at the start of a sync. Younger ones may
+ *  belong to a sync still running on another device, so they are left alone. */
+const val STALE_TMP_AGE_SEC = 15 * 60L
+
+/** Only names this app creates: "<file>.<ext>.tmp". */
+fun isTransferLeftover(name: String) =
+    name.endsWith(".tmp", ignoreCase = true) && name.dropLast(4).contains('.')
+
+fun shellQuote(s: String) = "'" + s.replace("'", "'\\''") + "'"
+
+/** Removes stale .tmp leftovers under [dir] on the Pi; hidden folders (.trash, ...) are skipped. */
+fun cleanRemoteLeftovers(sftp: SFTPClient, dir: String, nowSec: Long): Int {
+    var removed = 0
+    val entries = try { sftp.ls(dir) } catch (e: Exception) { return 0 }
+    for (e in entries) {
+        if (e.name.startsWith(".")) continue
+        val path = "$dir/${e.name}"
+        if (e.isDirectory) {
+            removed += cleanRemoteLeftovers(sftp, path, nowSec)
+        } else if (isTransferLeftover(e.name) && nowSec - (e.attributes.mtime ?: nowSec) > STALE_TMP_AGE_SEC) {
+            if (runCatching { sftp.rm(path) }.isSuccess) removed++
+        }
+    }
+    return removed
+}
+
+fun cleanLocalLeftovers(dir: File, nowSec: Long): Int {
+    var removed = 0
+    for (f in dir.listFiles() ?: return 0) {
+        if (f.name.startsWith(".")) continue
+        if (f.isDirectory) removed += cleanLocalLeftovers(f, nowSec)
+        else if (isTransferLeftover(f.name) && nowSec - f.lastModified() / 1000L > STALE_TMP_AGE_SEC && f.delete()) removed++
+    }
+    return removed
+}
+
+fun cleanSafLeftovers(dir: DocumentFile, nowSec: Long): Int {
+    var removed = 0
+    for (f in dir.listFiles()) {
+        val name = f.name ?: continue
+        if (name.startsWith(".")) continue
+        if (f.isDirectory) removed += cleanSafLeftovers(f, nowSec)
+        else if (isTransferLeftover(name) && nowSec - f.lastModified() / 1000L > STALE_TMP_AGE_SEC && f.delete()) removed++
+    }
+    return removed
+}
+
+/** Puts the finished SD-card temp file in place of [path]. SAF has no atomic replace, so the old copy is
+ *  removed right before the rename; the gap is a single provider call. */
+fun swapInSafFile(root: DocumentFile, path: String, tmpDoc: DocumentFile): DocumentFile {
+    findSafFile(root, path)?.let { old ->
+        if (!old.delete()) throw IOException("Couldn't replace $path on the SD card.")
+    }
+    if (!tmpDoc.renameTo(path.substringAfterLast('/'))) {
+        throw IOException("Couldn't finish writing $path on the SD card (the download is kept as $path.tmp).")
+    }
+    return tmpDoc
+}
+
 /** Internal storage and each SD-card folder keep their own record of the last sync. */
 fun manifestFileFor(context: Context, useSdCard: Boolean, sdCardUri: Uri?): File {
     val key = if (useSdCard && sdCardUri != null) "sd_" + Integer.toHexString(sdCardUri.toString().hashCode()) else "internal"
@@ -143,6 +210,10 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
 
     try {
         val sftp = ssh.newSFTPClient()
+
+        onProgress("Cleaning up unfinished transfers...", 0f)
+        val nowSec = System.currentTimeMillis() / 1000L
+        cleanRemoteLeftovers(sftp, REMOTE_ROOT, nowSec)
 
         onProgress("Scanning local and remote directories...", 0f)
         val remoteMap = getRemoteFiles(sftp, REMOTE_ROOT).mapKeys { it.key.removePrefix("$REMOTE_ROOT/") }.toMutableMap()
@@ -158,9 +229,11 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
         } else null
 
         if (safRoot != null) {
+            cleanSafLeftovers(safRoot, nowSec)
             localMap.putAll(getLocalFilesSaf(safRoot, ""))
         } else {
             if (!standardDir.exists()) standardDir.mkdirs()
+            cleanLocalLeftovers(standardDir, nowSec)
             localMap.putAll(getLocalFilesStandard(standardDir, ""))
         }
 
@@ -255,11 +328,30 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
             }
         }
 
+        // Moves [src] over [dst] on the Pi in one step: rename(2) replaces the target atomically, so the
+        // file is never missing. SFTP v3 has no overwriting rename, hence the shell; if that fails
+        // (e.g. no POSIX shell), fall back to delete + rename.
+        fun replaceRemote(src: String, dst: String) {
+            val moved = runCatching {
+                ssh.startSession().use { session ->
+                    val cmd = session.exec("mv -f -- ${shellQuote(src)} ${shellQuote(dst)}")
+                    cmd.join(60, TimeUnit.SECONDS)
+                    cmd.exitStatus == 0
+                }
+            }.getOrDefault(false)
+            if (moved) return
+            // The mv may still have gone through (e.g. timed out waiting for its exit status).
+            if (sftp.statExistence(src) == null && sftp.statExistence(dst) != null) return
+            try { sftp.rm(dst) } catch (e: Exception) {}
+            sftp.rename(src, dst)
+        }
+
         fun upload(f: String) {
             val remotePath = "$REMOTE_ROOT/$f"
             val tmpRemotePath = "$remotePath.tmp"
             ensureRemoteParent(remotePath)
             val safFile = safRoot?.let { findSafFile(it, f) ?: throw IOException("Missing on the SD card: $f") }
+            val expectedSize: Long
 
             if (isPlaylist(f)) {
                 val content = if (safFile != null) {
@@ -273,17 +365,28 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
                     if (trimmed.isEmpty() || trimmed.startsWith("#")) trimmed
                     else convertToRelativePath(trimmed, knownPaths)
                 }
-                sftp.put(StringSourceFile(File(f).name, processed), tmpRemotePath)
+                val source = StringSourceFile(File(f).name, processed)
+                expectedSize = source.length
+                sftp.put(source, tmpRemotePath)
             } else {
                 if (safFile != null) {
+                    expectedSize = safFile.length()
                     sftp.put(SafSourceFile(context.contentResolver, safFile), tmpRemotePath)
                 } else {
-                    sftp.put(File(standardDir, f).absolutePath, tmpRemotePath)
+                    val file = File(standardDir, f)
+                    expectedSize = file.length()
+                    sftp.put(file.absolutePath, tmpRemotePath)
                 }
             }
 
-            try { sftp.rm(remotePath) } catch (e: Exception) {}
-            sftp.rename(tmpRemotePath, remotePath)
+            // Only a complete copy may replace the Pi's file.
+            val sent = sftp.stat(tmpRemotePath).size
+            if (sent != expectedSize) {
+                runCatching { sftp.rm(tmpRemotePath) }
+                throw IOException("Upload of $f was incomplete ($sent of $expectedSize bytes). " +
+                    "The Pi's copy was left untouched; sync again.")
+            }
+            replaceRemote(tmpRemotePath, remotePath)
 
             val localTime = localMap[f]?.first ?: 0L
             sftp.setattr(remotePath, FileAttributes.Builder().withAtimeMtime(localTime, localTime).build())
@@ -295,14 +398,26 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
         fun download(f: String) {
             val remotePath = "$REMOTE_ROOT/$f"
             val remoteTime = remoteMap[f]?.first ?: 0L
-            val safFile = safRoot?.let { getOrCreateSafFile(it, f) }
             val localFile = File(standardDir, f)
+            // Downloads go to "<name>.tmp" first and replace the real file only once complete, on internal
+            // storage and on the SD card alike. A half-written phone copy must never look like a local
+            // edit, or the next Push would upload it over the Pi's good copy.
+            val expectedSize = sftp.stat(remotePath).size
+            fun checkComplete(got: Long) {
+                if (got != expectedSize) throw IOException("Download of $f was incomplete ($got of $expectedSize " +
+                    "bytes). The phone's copy was left untouched; sync again.")
+            }
+            var safFile: DocumentFile? = null
 
             if (isPlaylist(f)) {
                 val tempFile = File.createTempFile("playlist", ".m3u", context.cacheDir)
-                sftp.get(remotePath, tempFile.absolutePath)
-                val content = tempFile.readText()
-                tempFile.delete()
+                val content = try {
+                    sftp.get(remotePath, tempFile.absolutePath)
+                    checkComplete(tempFile.length())
+                    tempFile.readText()
+                } finally {
+                    tempFile.delete()
+                }
 
                 val rootPrefix = if (useSdCard && sdCardUri != null) {
                     val pathStr = sdCardUri.path ?: ""
@@ -321,23 +436,33 @@ suspend fun syncMusic(context: Context, sdCardUri: Uri?, useSdCard: Boolean, mod
                     }
                 }
 
-                if (safFile != null) {
-                    context.contentResolver.openOutputStream(safFile.uri, "wt")?.use { it.write(processed.toByteArray()) }
+                if (safRoot != null) {
+                    val tmpDoc = getOrCreateSafFile(safRoot, "$f.tmp")
+                    context.contentResolver.openOutputStream(tmpDoc.uri, "wt")?.use { it.write(processed.toByteArray()) }
+                        ?: throw IOException("Can't write $f on the SD card.")
+                    safFile = swapInSafFile(safRoot, f, tmpDoc)
                 } else {
+                    val tmpFile = File(localFile.path + ".tmp")
                     localFile.parentFile?.mkdirs()
-                    localFile.writeText(processed)
+                    tmpFile.writeText(processed)
+                    Files.move(tmpFile.toPath(), localFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
                     localFile.setLastModified(remoteTime * 1000L)
                 }
             } else {
-                if (safFile != null) {
-                    // Note: For SAF we download straight to the file because DocumentFile renaming is complex
-                    sftp.get(remotePath, createSafDestFile(context.contentResolver, safFile))
+                if (safRoot != null) {
+                    val tmpDoc = getOrCreateSafFile(safRoot, "$f.tmp")
+                    sftp.get(remotePath, createSafDestFile(context.contentResolver, tmpDoc))
+                    checkComplete(tmpDoc.length())
+                    safFile = swapInSafFile(safRoot, f, tmpDoc)
                 } else {
                     val tmpFile = File(localFile.path + ".tmp")
                     localFile.parentFile?.mkdirs()
                     sftp.get(remotePath, tmpFile.absolutePath)
-                    if (localFile.exists()) localFile.delete()
-                    tmpFile.renameTo(localFile)
+                    checkComplete(tmpFile.length())
+                    // Same-folder rename: replaces the old copy in one step, so it is never missing.
+                    Files.move(tmpFile.toPath(), localFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
                     localFile.setLastModified(remoteTime * 1000L)
                 }
             }
